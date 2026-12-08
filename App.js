@@ -17,7 +17,6 @@ import {
   ToastAndroid,
   ActivityIndicator,
   AppState,
-  InteractionManager,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, initialWindowMetrics, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -647,6 +646,9 @@ function MainApp() {
   const [selectedPhotoFull, setSelectedPhotoFull] = useState(null); // Modal fullscreen viewer foto persil
   const [successModalData, setSuccessModalData] = useState(null); // Modal popup "Berhasil Ditambahkan"
   const [tsNoticeModalVisible, setTsNoticeModalVisible] = useState(false); // Modal popup pemberitahuan TS
+  // State edit titik koordinat pelanggan via interactive Maps Rumah (dideklarasikan di atas sebelum BackHandler)
+  const [editingPelangganForMap, setEditingPelangganForMap] = useState(null);
+  const [editingPelangganSource, setEditingPelangganSource] = useState('data_pelanggan');
 
   // Jarak rute jalan riil dari lokasi saya ke masing-masing pelanggan (bukan garis lurus)
   const [roadDistances, setRoadDistances] = useState({});
@@ -789,17 +791,13 @@ function MainApp() {
       }
     };
 
-    const interactionHandle = InteractionManager.runAfterInteractions(() => {
-      initializeDatabase();
-    });
-    // Pengaman: pastikan database tetap dimuat maksimal 120ms setelah mount
+    // Tunda 50ms agar Dashboard tampil lebih dulu pada frame pertama sebelum membaca database
     fallbackTimer = setTimeout(() => {
       initializeDatabase();
-    }, 120);
+    }, 50);
 
     return () => {
       isMounted = false;
-      if (interactionHandle && interactionHandle.cancel) interactionHandle.cancel();
       if (fallbackTimer) clearTimeout(fallbackTimer);
       if (legacyTimer) clearTimeout(legacyTimer);
     };
@@ -1632,10 +1630,7 @@ function MainApp() {
     setSelectedPelangganIds((prev) => prev.filter((itemId) => itemId !== id));
   };
 
-  // State & Handler untuk meng-edit titik koordinat pelanggan via interactive Maps Rumah
-  const [editingPelangganForMap, setEditingPelangganForMap] = useState(null);
-  const [editingPelangganSource, setEditingPelangganSource] = useState('data_pelanggan');
-
+  // Handler untuk meng-edit titik koordinat pelanggan via interactive Maps Rumah
   const handleOpenEditCustomerMap = (customer) => {
     if (!customer) return;
     setEditingPelangganSource(currentScreen === 'daftar_tagihan' ? 'daftar_tagihan' : 'data_pelanggan');
@@ -4270,9 +4265,14 @@ class AppErrorBoundary extends React.Component {
             <Text style={{ fontSize: 17, fontWeight: '800', color: '#0F172A', textAlign: 'center', marginBottom: 8 }}>
               Terjadi Kendala Sementara
             </Text>
-            <Text style={{ fontSize: 13, color: '#475569', textAlign: 'center', lineHeight: 19, marginBottom: 18 }}>
+            <Text style={{ fontSize: 13, color: '#475569', textAlign: 'center', lineHeight: 19, marginBottom: 12 }}>
               Data Anda tetap aman tersimpan di perangkat. Tekan tombol di bawah untuk memuat ulang tampilan.
             </Text>
+            {this.state.errorMessage ? (
+              <Text style={{ fontSize: 11, color: '#94A3B8', textAlign: 'center', marginBottom: 14 }} numberOfLines={3}>
+                {this.state.errorMessage}
+              </Text>
+            ) : null}
             <TouchableOpacity
               onPress={this.handleReset}
               activeOpacity={0.85}
