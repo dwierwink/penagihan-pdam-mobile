@@ -31,7 +31,7 @@ function MapViewer({ style, periodKey = '', userLocation, userHeading, customers
     if (!force && lastLocRef.current) {
       const dLat = Math.abs(lastLocRef.current.lat - loc.lat);
       const dLng = Math.abs(lastLocRef.current.lng - loc.lng);
-      if (dLat < 0.000018 && dLng < 0.000018 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 3.5) {
+      if (dLat < 0.000008 && dLng < 0.000008 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 3.5) {
         return;
       }
     }

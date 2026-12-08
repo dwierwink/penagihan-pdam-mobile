@@ -2274,10 +2274,13 @@ function MainApp() {
       if (!force && lastLocUpdate) {
         const dLat = Math.abs(lastLocUpdate.lat - lat);
         const dLng = Math.abs(lastLocUpdate.lng - lng);
-        if (dLat < 0.000035 && dLng < 0.000035 && (now - lastLocTime) < 6000) {
+        const minDeltaDeg = needsContinuousTracking ? 0.000010 : 0.000035;
+        const minIntervalMs = needsContinuousTracking ? 800 : 2500;
+        const maxQuietMs = needsContinuousTracking ? 2500 : 6000;
+        if (dLat < minDeltaDeg && dLng < minDeltaDeg && (now - lastLocTime) < maxQuietMs) {
           return;
         }
-        if ((now - lastLocTime) < 2500) {
+        if ((now - lastLocTime) < minIntervalMs) {
           return;
         }
       }
@@ -2388,13 +2391,13 @@ function MainApp() {
           } catch (e) {}
         }
 
-        // 3. Sensor kontinu GPS + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
+        // 3. Sensor kontinu GPS Real-Time + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
         if (needsContinuousTracking && isMounted) {
           subscription = await Location.watchPositionAsync(
             {
-              accuracy: Location.Accuracy.Balanced || Location.Accuracy.High,
-              timeInterval: 3000,
-              distanceInterval: 5,
+              accuracy: Location.Accuracy.High || Location.Accuracy.BestForNavigation,
+              timeInterval: 1000,
+              distanceInterval: 1.5,
             },
             (loc) => {
               if (isMounted && loc && loc.coords) {

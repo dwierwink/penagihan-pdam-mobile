@@ -434,7 +434,7 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
 
     <!-- Quick Filter Chips -->
     <div class="chip-row">
-      <div id="chip-follow" class="chip">🎯 Ikuti Posisi Saya</div>
+      <div id="chip-follow" class="chip following">🎯 Ikuti Posisi Saya (Aktif)</div>
       <div id="chip-heading" class="chip">🧭 Sesuai Arah</div>
       <div id="chip-rute" class="chip active">🔒 Rute Terkunci</div>
       <div id="chip-layer" class="chip">🛰️ Peta Satelit</div>
@@ -460,7 +460,9 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
     let currentLng = ${startLng};
     let userGpsLat = ${initLat};
     let userGpsLng = ${initLng};
-    let followUser = false;
+    let followUser = true; // Aktif secara default: langsung mengikuti pergerakan pengguna secara real-time
+    let hasCenteredOnInitialGps = false;
+    let programmaticMoveTimer = null;
     let isMapZooming = false;
     let isUserTouching = false;
     let pendingLocationUpdate = null;
@@ -1734,9 +1736,10 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       }
     }
 
-    // Klik chip "Rute Terkunci": pusatkan kembali kamera ke rute bulan ini tanpa mengubah garis rute
+    // Klik chip "Rute Terkunci": pusatkan kembali kamera ke seluruh rute bulan ini tanpa mengubah garis rute
     function toggleRoute() {
       isRouteVisible = true;
+      disableFollowUser();
       if (lockedRoadPoints && lockedRoadPoints.length >= 2) {
         updateRouteDisplay(lockedRoadPoints);
       }
@@ -1745,7 +1748,7 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
     }
     document.getElementById('chip-rute').addEventListener('click', toggleRoute);
 
-    // 7. Menerima Update GPS Real-Time (HANYA update titik posisi saya; JANGAN PERNAH mengubah rute biru terkunci!)
+    // 7. Menerima Update GPS Real-Time (Ikuti posisi saya secara real-time & halus saat bergerak; rute biru tetap terkunci!)
     window.handleLocationUpdate = function(lat, lng, accuracy, heading) {
       if (typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) return;
       hasReceivedNativeGps = true;
@@ -1755,23 +1758,50 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       currentLat = lat;
       currentLng = lng;
 
+      // Selalu perbarui posisi marker GPS biru secara real-time
+      createOrUpdateGpsMarker(lat, lng, accuracy, heading);
+
       if (isMapZooming || isUserTouching || (map && map._animatingZoom)) {
         pendingLocationUpdate = { lat: lat, lng: lng, accuracy: accuracy, heading: heading };
         return;
       }
 
-      createOrUpdateGpsMarker(lat, lng, accuracy, heading);
+      // Smooth Camera Follow: Otomatis ikuti posisi pengguna saat bergerak secara real-time
+      if (followUser && map) {
+        // Saat GPS pertama kali terkunci di area layanan (<= 50 km dari pelanggan, atau belum ada pelanggan), langsung pusatkan ke posisi saya
+        if (!hasCenteredOnInitialGps) {
+          hasCenteredOnInitialGps = true;
+          let isNearRoute = true;
+          if (Array.isArray(currentValidCustomers) && currentValidCustomers.length > 0) {
+            const dFirst = calculateDistanceMeters(lat, lng, currentValidCustomers[0].lat, currentValidCustomers[0].lng);
+            isNearRoute = dFirst <= 50000;
+          }
+          if (isNearRoute) {
+            lastPanLat = lat;
+            lastPanLng = lng;
+            isProgrammaticMove = true;
+            if (programmaticMoveTimer) clearTimeout(programmaticMoveTimer);
+            const targetZoom = Math.max(map.getZoom(), 17);
+            map.setView([lat, lng], targetZoom, { animate: true, duration: 0.5 });
+            programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 650);
+            return;
+          }
+        }
 
-      // Smooth Camera Follow HANYA jika pengguna secara eksplisit mengaktifkan chip "Ikuti Posisi Saya"
-      if (followUser && !isMapZooming && !isUserTouching && !(map && map._animatingZoom)) {
         let distFromLastPan = 999;
         if (lastPanLat !== null && lastPanLng !== null) {
           distFromLastPan = calculateDistanceMeters(lastPanLat, lastPanLng, lat, lng);
         }
-        if (distFromLastPan >= 2.0) {
+        const mapCenter = map.getCenter();
+        const distFromCamera = mapCenter ? calculateDistanceMeters(mapCenter.lat, mapCenter.lng, lat, lng) : 999;
+
+        if (distFromLastPan >= 1.0 || distFromCamera >= 4.0) {
           lastPanLat = lat;
           lastPanLng = lng;
-          map.panTo([lat, lng], { animate: true, duration: 0.5, easeLinearity: 0.25 });
+          isProgrammaticMove = true;
+          if (programmaticMoveTimer) clearTimeout(programmaticMoveTimer);
+          map.panTo([lat, lng], { animate: true, duration: 0.45, easeLinearity: 0.25 });
+          programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 550);
         }
       }
     };
@@ -1893,7 +1923,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
     map.on('rotatestart', function() {
       if (!isProgrammaticMove) {
         userHasInteractedWithMap = true;
-        disableFollowUser();
       }
       if (isHeadingFollowActive) {
         isHeadingFollowActive = false;
@@ -1993,15 +2022,20 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       const chipFollow = document.getElementById('chip-follow');
       if (!followUser) {
         followUser = true;
-        lastPanLat = currentLat;
-        lastPanLng = currentLng;
+        hasCenteredOnInitialGps = true;
+        const targetLat = userGpsLat || currentLat;
+        const targetLng = userGpsLng || currentLng;
+        lastPanLat = targetLat;
+        lastPanLng = targetLng;
         if (chipFollow) {
           chipFollow.classList.add('following');
           chipFollow.innerText = '🎯 Ikuti Posisi Saya (Aktif)';
         }
         isProgrammaticMove = true;
-        map.flyTo([userGpsLat || currentLat, userGpsLng || currentLng], 17, { duration: 0.7 });
-        setTimeout(function() { isProgrammaticMove = false; }, 800);
+        if (programmaticMoveTimer) clearTimeout(programmaticMoveTimer);
+        const targetZoom = Math.max(map.getZoom(), 17);
+        map.flyTo([targetLat, targetLng], targetZoom, { duration: 0.65 });
+        programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 750);
       } else {
         followUser = false;
         if (chipFollow) {
@@ -2022,6 +2056,7 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       }
     }
 
+    // Hanya geser manual 1 jari (drag) yang menghentikan auto-follow; zoom & rotasi 2 jari tetap mempertahankan auto-follow!
     map.on('dragstart', function() {
       if (!isProgrammaticMove) {
         userHasInteractedWithMap = true;
@@ -2037,7 +2072,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       isMapZooming = true;
       if (!isProgrammaticMove) {
         userHasInteractedWithMap = true;
-        disableFollowUser();
       }
     });
 
@@ -2054,7 +2088,7 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
           if (!isMapZooming && !isUserTouching) {
             window.handleLocationUpdate(p.lat, p.lng, p.accuracy, p.heading);
           }
-        }, 250);
+        }, 200);
       }
     });
 
@@ -2077,7 +2111,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       btnZoomIn.addEventListener('click', function(e) {
         e.stopPropagation();
         userHasInteractedWithMap = true;
-        disableFollowUser();
         if (map) map.zoomIn(0.5);
       });
     }
@@ -2085,7 +2118,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       btnZoomOut.addEventListener('click', function(e) {
         e.stopPropagation();
         userHasInteractedWithMap = true;
-        disableFollowUser();
         if (map) map.zoomOut(0.5);
       });
     }
@@ -2100,17 +2132,19 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
 
     const mapEl = document.getElementById('map');
     if (mapEl) {
-      mapEl.addEventListener('touchstart', function(e) {
+      mapEl.addEventListener('touchstart', function() {
         isUserTouching = true;
-        if (e.touches && e.touches.length > 1) {
-          disableFollowUser();
-        }
       }, { passive: true });
 
       mapEl.addEventListener('touchend', function(e) {
         if (!e.touches || e.touches.length === 0) {
           setTimeout(function() {
             isUserTouching = false;
+            if (pendingLocationUpdate && !isMapZooming) {
+              const p = pendingLocationUpdate;
+              pendingLocationUpdate = null;
+              window.handleLocationUpdate(p.lat, p.lng, p.accuracy, p.heading);
+            }
           }, 180);
         }
       }, { passive: true });
