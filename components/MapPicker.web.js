@@ -2,9 +2,16 @@ import React, { useEffect, useRef } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { getPickerMapHtml } from './generatePickerHtml';
 
-export default function MapPicker({ style, initialCoords, onSelectCoords }) {
+function MapPicker({ style, initialCoords, onSelectCoords }) {
   const iframeRef = useRef(null);
-  const html = getPickerMapHtml(initialCoords);
+  const onSelectCoordsRef = useRef(onSelectCoords);
+  onSelectCoordsRef.current = onSelectCoords;
+
+  // Simpan HTML awal di dalam ref agar iframe TIDAK PERNAH me-reload saat pin digeser atau GPS terupdate
+  const htmlRef = useRef(null);
+  if (!htmlRef.current) {
+    htmlRef.current = getPickerMapHtml(initialCoords);
+  }
 
   useEffect(() => {
     const handleWindowMessage = (event) => {
@@ -16,21 +23,21 @@ export default function MapPicker({ style, initialCoords, onSelectCoords }) {
           return;
         }
       }
-      if (data && (data.type === 'CONFIRM_COORD' || data.type === 'COORD_CHANGED') && onSelectCoords) {
-        onSelectCoords(data.lat, data.lng, data.type === 'CONFIRM_COORD');
+      if (data && (data.type === 'CONFIRM_COORD' || data.type === 'COORD_CHANGED') && onSelectCoordsRef.current) {
+        onSelectCoordsRef.current(data.lat, data.lng, data.type === 'CONFIRM_COORD');
       }
     };
 
     window.addEventListener('message', handleWindowMessage);
     return () => window.removeEventListener('message', handleWindowMessage);
-  }, [onSelectCoords]);
+  }, []);
 
   return (
     <View style={[styles.container, style]}>
       <iframe
         ref={iframeRef}
         title="Google Maps Picker Alamat Rumah"
-        srcDoc={html}
+        srcDoc={htmlRef.current}
         style={{
           width: '100%',
           height: '100%',
@@ -42,6 +49,8 @@ export default function MapPicker({ style, initialCoords, onSelectCoords }) {
     </View>
   );
 }
+
+export default React.memo(MapPicker);
 
 const styles = StyleSheet.create({
   container: {

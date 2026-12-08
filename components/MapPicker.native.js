@@ -1,17 +1,25 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { View, StyleSheet, ActivityIndicator } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { getPickerMapHtml } from './generatePickerHtml';
 
-export default function MapPicker({ style, initialCoords, onSelectCoords }) {
+function MapPicker({ style, initialCoords, onSelectCoords }) {
   const webViewRef = useRef(null);
-  const html = getPickerMapHtml(initialCoords);
+  const onSelectCoordsRef = useRef(onSelectCoords);
+  onSelectCoordsRef.current = onSelectCoords;
+
+  // Simpan HTML awal di dalam ref agar WebView TIDAK PERNAH me-reload saat pin digeser atau GPS terupdate
+  const htmlRef = useRef(null);
+  if (!htmlRef.current) {
+    htmlRef.current = getPickerMapHtml(initialCoords);
+  }
+  const webViewSource = useMemo(() => ({ html: htmlRef.current }), []);
 
   const handleMessage = (event) => {
     try {
       const data = JSON.parse(event.nativeEvent.data);
-      if (data && (data.type === 'CONFIRM_COORD' || data.type === 'COORD_CHANGED') && onSelectCoords) {
-        onSelectCoords(data.lat, data.lng, data.type === 'CONFIRM_COORD');
+      if (data && (data.type === 'CONFIRM_COORD' || data.type === 'COORD_CHANGED') && onSelectCoordsRef.current) {
+        onSelectCoordsRef.current(data.lat, data.lng, data.type === 'CONFIRM_COORD');
       }
     } catch (e) {
       console.warn('WebView message error:', e);
@@ -23,11 +31,17 @@ export default function MapPicker({ style, initialCoords, onSelectCoords }) {
       <WebView
         ref={webViewRef}
         originWhitelist={['*']}
-        source={{ html }}
+        source={webViewSource}
         style={styles.webView}
         javaScriptEnabled={true}
         domStorageEnabled={true}
         geolocationEnabled={true}
+        androidLayerType="hardware"
+        overScrollMode="never"
+        bounces={false}
+        scrollEnabled={false}
+        mixedContentMode="always"
+        startInLoadingState={true}
         onMessage={handleMessage}
         renderLoading={() => (
           <View style={styles.loadingContainer}>
@@ -38,6 +52,8 @@ export default function MapPicker({ style, initialCoords, onSelectCoords }) {
     </View>
   );
 }
+
+export default React.memo(MapPicker);
 
 const styles = StyleSheet.create({
   container: {

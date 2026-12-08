@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { getMapHtml } from './generateMapHtml';
 
-export default function MapViewer({ style, userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, isPhotoModalOpen }) {
+function MapViewer({ style, periodKey = '', userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, isPhotoModalOpen }) {
   const iframeRef = useRef(null);
   const isLoadedRef = useRef(false);
 
@@ -20,7 +20,7 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
   const initialCustomersRef = useRef(customers);
   const htmlRef = useRef(null);
   if (!htmlRef.current) {
-    htmlRef.current = getMapHtml(initialCoordsRef.current, initialCustomersRef.current);
+    htmlRef.current = getMapHtml(initialCoordsRef.current, initialCustomersRef.current, periodKey);
   }
 
   const lastLocRef = useRef(null);
@@ -31,7 +31,7 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
     if (!force && lastLocRef.current) {
       const dLat = Math.abs(lastLocRef.current.lat - loc.lat);
       const dLng = Math.abs(lastLocRef.current.lng - loc.lng);
-      if (dLat < 0.000008 && dLng < 0.000008 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 1.5) {
+      if (dLat < 0.000018 && dLng < 0.000018 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 3.5) {
         return;
       }
     }
@@ -53,7 +53,7 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
   const lastHeadingRef = useRef(null);
   const sendHeadingToIframe = (heading) => {
     if (typeof heading !== 'number' || isNaN(heading)) return;
-    if (lastHeadingRef.current !== null && Math.abs(lastHeadingRef.current - heading) < 2.5) {
+    if (lastHeadingRef.current !== null && Math.abs(lastHeadingRef.current - heading) < 4.0) {
       return;
     }
     lastHeadingRef.current = heading;
@@ -70,7 +70,6 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
     }
   };
 
-  const lastCustomersFingerprintRef = useRef('');
   const getCustomersFingerprint = (list) => {
     if (!Array.isArray(list)) return '';
     return list.map((c) => {
@@ -82,6 +81,7 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
       return `${id}:${lat}:${lng}:${foto}`;
     }).join('|');
   };
+  const lastCustomersFingerprintRef = useRef(getCustomersFingerprint(initialCustomersRef.current));
 
   const sendCustomersToIframe = (custList, force = false) => {
     if (!iframeRef.current || !iframeRef.current.contentWindow || !isLoadedRef.current) return;
@@ -197,6 +197,8 @@ export default function MapViewer({ style, userLocation, userHeading, customers 
     </View>
   );
 }
+
+export default React.memo(MapViewer);
 
 const styles = StyleSheet.create({
   container: {

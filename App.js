@@ -16,6 +16,7 @@ import {
   BackHandler,
   ToastAndroid,
   ActivityIndicator,
+  AppState,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, initialWindowMetrics, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -248,14 +249,17 @@ const FOTO_CACHE_DB_FILE = DATABASE_STORAGE_DIR
   ? `${DATABASE_STORAGE_DIR}cache_foto.json`
   : null;
 
-// Pastikan folder internal tersedia
+// Pastikan folder internal tersedia (cache status agar tidak memanggil stat disk berulang kali)
+const ensuredDirsCache = new Set();
 const ensureDirectoryExists = async (dirPath) => {
   if (!dirPath || Platform.OS === 'web' || !FileSystem) return;
+  if (ensuredDirsCache.has(dirPath)) return;
   try {
     const dirInfo = await FileSystem.getInfoAsync(dirPath);
     if (!dirInfo.exists) {
       await FileSystem.makeDirectoryAsync(dirPath, { intermediates: true });
     }
+    ensuredDirsCache.add(dirPath);
   } catch (err) {
     console.warn(`Gagal membuat folder ${dirPath}:`, err);
   }
@@ -606,8 +610,23 @@ function MainApp() {
   const [roadDistances, setRoadDistances] = useState({});
   const roadDistanceCacheRef = useRef(new Map());
 
-  // Status loading data dari internal storage
+  // Status loading data dari internal storage & status foreground aplikasi (hemat baterai & anti-panas)
   const [isStorageLoaded, setIsStorageLoaded] = useState(false);
+  const [isAppActive, setIsAppActive] = useState(true);
+  const lastLocationFetchTimeRef = useRef(0);
+  const lastSavedPelangganRef = useRef(null);
+  const lastSavedTagihanRef = useRef(null);
+  const lastSavedFotoRef = useRef(null);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setIsAppActive(nextState === 'active');
+    });
+    return () => {
+      if (sub && sub.remove) sub.remove();
+    };
+  }, []);
 
   // Inisialisasi & Muat seluruh database dari penyimpanan internal saat aplikasi dibuka
   useEffect(() => {
@@ -622,12 +641,15 @@ function MainApp() {
 
       if (isMounted) {
         if (savedPelanggan && Array.isArray(savedPelanggan) && savedPelanggan.length > 0) {
+          lastSavedPelangganRef.current = savedPelanggan;
           setDaftarPelanggan(savedPelanggan);
         }
         if (savedTagihan && Array.isArray(savedTagihan) && savedTagihan.length > 0) {
+          lastSavedTagihanRef.current = savedTagihan;
           setDaftarTagihanPelanggan(savedTagihan);
         }
         if (savedFotoCache && typeof savedFotoCache === 'object' && Object.keys(savedFotoCache).length > 0) {
+          lastSavedFotoRef.current = savedFotoCache;
           setFotoPersilByPelanggan(savedFotoCache);
         }
         setIsStorageLoaded(true);
@@ -640,25 +662,35 @@ function MainApp() {
     };
   }, []);
 
-  // Simpan otomatis ke penyimpanan internal jika Master Data Pelanggan berubah
+  // Simpan otomatis ke penyimpanan internal dengan debounce ringan (mencegah penulisan ganda & beban CPU/disk berlebih)
   useEffect(() => {
-    if (!isStorageLoaded) return;
-    savePelangganToInternalStorage(daftarPelanggan);
+    if (!isStorageLoaded || daftarPelanggan === lastSavedPelangganRef.current) return;
+    const timer = setTimeout(() => {
+      lastSavedPelangganRef.current = daftarPelanggan;
+      savePelangganToInternalStorage(daftarPelanggan);
+    }, 450);
+    return () => clearTimeout(timer);
   }, [daftarPelanggan, isStorageLoaded]);
 
-  // Simpan otomatis ke penyimpanan internal jika Daftar Tagihan berubah
   useEffect(() => {
-    if (!isStorageLoaded) return;
-    saveTagihanToInternalStorage(daftarTagihanPelanggan);
+    if (!isStorageLoaded || daftarTagihanPelanggan === lastSavedTagihanRef.current) return;
+    const timer = setTimeout(() => {
+      lastSavedTagihanRef.current = daftarTagihanPelanggan;
+      saveTagihanToInternalStorage(daftarTagihanPelanggan);
+    }, 450);
+    return () => clearTimeout(timer);
   }, [daftarTagihanPelanggan, isStorageLoaded]);
 
-  // Simpan otomatis ke penyimpanan internal jika Cache Foto Persil berubah
   useEffect(() => {
-    if (!isStorageLoaded) return;
-    saveFotoCacheToInternalStorage(fotoPersilByPelanggan);
+    if (!isStorageLoaded || fotoPersilByPelanggan === lastSavedFotoRef.current) return;
+    const timer = setTimeout(() => {
+      lastSavedFotoRef.current = fotoPersilByPelanggan;
+      saveFotoCacheToInternalStorage(fotoPersilByPelanggan);
+    }, 450);
+    return () => clearTimeout(timer);
   }, [fotoPersilByPelanggan, isStorageLoaded]);
 
-  // Data pelanggan untuk rute tagihan sesuai periode aktif (selaras dengan Daftar Tagihan yang belum selesai)
+  // Data pelanggan untuk rute tagihan sesuai periode aktif (TERKUNCI per bulan & tahun, tidak ikut bergeser saat GPS bergerak)
   const rutePelanggan = useMemo(() => {
     // 1. Ambil seluruh data tagihan pelanggan pada periode aktif yang BELUM selesai
     const normSelectedMonth = String(selectedMonth || '').trim().toLowerCase();
@@ -702,64 +734,46 @@ function MainApp() {
         (tagihan.id && fotoPersilByPelanggan[tagihan.id]) ||
         null;
 
-      let distanceKm = null;
-      if (
-        userLocation &&
-        coords &&
-        typeof userLocation.lat === 'number' &&
-        typeof userLocation.lng === 'number' &&
-        !isNaN(userLocation.lat) &&
-        !isNaN(userLocation.lng)
-      ) {
-        if (tagihanKey && roadDistances[tagihanKey] != null) {
-          distanceKm = roadDistances[tagihanKey];
-        } else {
-          const straightKm = getHaversineDistanceKm(
-            userLocation.lat,
-            userLocation.lng,
-            coords.lat,
-            coords.lng
-          );
-          distanceKm = straightKm * 1.35;
-        }
-      }
-
       validCustomers.push({
         ...tagihan,
-        id: tagihanKey || String(Math.random()),
+        id: tagihanKey || `${coords.lat.toFixed(6)}_${coords.lng.toFixed(6)}`,
         lat: coords.lat,
         lng: coords.lng,
         _coords: coords,
-        _distanceKm: distanceKm,
         fotoPersil: foto,
       });
     });
 
-    // 3. Urutkan pelanggan sesuai jarak dari lokasi saya (seperti di Daftar Tagihan)
+    // 3. Urutkan secara deterministik agar daftar & rute bulan ini tetap konsisten/terkunci dan tidak memicu re-render peta
     validCustomers.sort((a, b) => {
-      const distA = typeof a._distanceKm === 'number' && !isNaN(a._distanceKm) ? a._distanceKm : null;
-      const distB = typeof b._distanceKm === 'number' && !isNaN(b._distanceKm) ? b._distanceKm : null;
-      if (distA == null && distB == null) return 0;
-      if (distA == null) return 1;
-      if (distB == null) return -1;
-      return distA - distB;
+      const smbA = String(a.noSmb || a.id || '');
+      const smbB = String(b.noSmb || b.id || '');
+      return smbA.localeCompare(smbB);
     });
 
     return validCustomers;
-  }, [daftarTagihanPelanggan, daftarPelanggan, selectedMonth, selectedYear, fotoPersilByPelanggan, userLocation, roadDistances]);
+  }, [daftarTagihanPelanggan, daftarPelanggan, selectedMonth, selectedYear, fotoPersilByPelanggan]);
 
-  // Handler untuk menampilkan foto persil saat nomor SMB pada rute tagihan diklik
-  const handleOpenFotoPersilFromMap = (data) => {
+  // Handler stabil (anti-re-render MapViewer) untuk menampilkan foto persil saat nomor SMB pada rute tagihan diklik
+  const fotoLookupRef = useRef({ fotoPersilByPelanggan, daftarTagihanPelanggan, daftarPelanggan });
+  fotoLookupRef.current = { fotoPersilByPelanggan, daftarTagihanPelanggan, daftarPelanggan };
+
+  const handleOpenFotoPersilFromMap = useCallback((data) => {
     if (!data) return;
     const smb = data.noSmb || data.nama || '';
     const custId = data.id || '';
+    const {
+      fotoPersilByPelanggan: fotoMap,
+      daftarTagihanPelanggan: listTgh,
+      daftarPelanggan: listPlg,
+    } = fotoLookupRef.current;
 
     const photoUri =
       data.fotoPersil ||
-      (smb && fotoPersilByPelanggan[smb]) ||
-      (custId && fotoPersilByPelanggan[custId]) ||
-      daftarTagihanPelanggan.find((t) => (smb && t.noSmb === smb) || (custId && t.id === custId))?.fotoPersil ||
-      daftarPelanggan.find((p) => (smb && p.noSmb === smb) || (custId && p.id === custId))?.fotoPersil ||
+      (smb && fotoMap[smb]) ||
+      (custId && fotoMap[custId]) ||
+      listTgh.find((t) => (smb && t.noSmb === smb) || (custId && t.id === custId))?.fotoPersil ||
+      listPlg.find((p) => (smb && p.noSmb === smb) || (custId && p.id === custId))?.fotoPersil ||
       null;
 
     if (photoUri) {
@@ -775,7 +789,7 @@ function MainApp() {
         Alert.alert('Foto Persil', msg);
       }
     }
-  };
+  }, []);
 
   // Android Back button handler: jangan langsung keluar aplikasi jika ditekan tombol back
   const lastBackPressRef = useRef(0);
@@ -2232,123 +2246,179 @@ function MainApp() {
     ]
   );
 
+  // Manajemen Sensor GPS & Kompas Hemat Daya (Anti-Panas):
+  // - Mode Realtime (watchPosition + watchHeading) HANYA aktif saat berada di layar 'rute_tagihan' & aplikasi foreground
+  // - Di layar lain (Home, Data Pelanggan, Daftar Tagihan, Edit Maps), sensor kontinu DIMATIKAN total dan hanya mengambil 1x lokasi saat diperlukan
   useEffect(() => {
+    if (!isAppActive) return;
+
     let isMounted = true;
     let subscription = null;
     let headingSubscription = null;
     let browserWatchId = null;
+    let webOrientationHandler = null;
+    let lastLocUpdate = null;
+    let lastLocTime = 0;
+    let lastHeadingUpdate = null;
+    let lastHeadingTime = 0;
 
-    async function startRealtimeTracking() {
+    const needsContinuousTracking = currentScreen === 'rute_tagihan';
+    const needsFreshSingleFix =
+      currentScreen === 'daftar_tagihan' ||
+      currentScreen === 'pilih_titik_alamat' ||
+      currentScreen === 'rute_tagihan';
+
+    const pushThrottledLocation = (lat, lng, accuracy, heading, force = false) => {
+      if (!isMounted || typeof lat !== 'number' || typeof lng !== 'number') return;
+      const now = Date.now();
+      if (!force && lastLocUpdate) {
+        const dLat = Math.abs(lastLocUpdate.lat - lat);
+        const dLng = Math.abs(lastLocUpdate.lng - lng);
+        if (dLat < 0.000035 && dLng < 0.000035 && (now - lastLocTime) < 6000) {
+          return;
+        }
+        if ((now - lastLocTime) < 2500) {
+          return;
+        }
+      }
+      lastLocUpdate = { lat, lng };
+      lastLocTime = now;
+      lastLocationFetchTimeRef.current = now;
+      setUserLocation({
+        lat,
+        lng,
+        accuracy,
+        heading: (typeof heading === 'number' && heading >= 0) ? heading : null,
+      });
+    };
+
+    const pushThrottledHeading = (heading) => {
+      if (!isMounted || typeof heading !== 'number' || isNaN(heading) || heading < 0) return;
+      const now = Date.now();
+      if ((now - lastHeadingTime) < 400) return;
+      if (lastHeadingUpdate !== null) {
+        const diff = Math.abs(((heading - lastHeadingUpdate + 540) % 360) - 180);
+        if (diff < 5.0) return;
+      }
+      lastHeadingUpdate = heading;
+      lastHeadingTime = now;
+      setUserHeading(heading);
+    };
+
+    async function manageLocationSensors() {
+      const isLocStale = (Date.now() - lastLocationFetchTimeRef.current) > 45000;
+
       // Mode Web Browser
       if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            if (isMounted && pos.coords) {
-              setUserLocation({
-                lat: pos.coords.latitude,
-                lng: pos.coords.longitude,
-                accuracy: pos.coords.accuracy,
-                heading: (typeof pos.coords.heading === 'number' && pos.coords.heading >= 0) ? pos.coords.heading : null,
-              });
-              if (typeof pos.coords.heading === 'number' && pos.coords.heading >= 0) {
-                setUserHeading(pos.coords.heading);
+        if (needsFreshSingleFix && (isLocStale || lastLocationFetchTimeRef.current === 0)) {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              if (isMounted && pos.coords) {
+                pushThrottledLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.coords.heading, true);
               }
-            }
-          },
-          (err) => console.warn('Geolocation initial error:', err),
-          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-        );
+            },
+            () => {},
+            { enableHighAccuracy: false, timeout: 8000, maximumAge: 30000 }
+          );
+        }
 
-        browserWatchId = navigator.geolocation.watchPosition(
-          (pos) => {
-            if (isMounted && pos.coords) {
-              setUserLocation({
-                lat: pos.coords.latitude,
-                lng: pos.coords.longitude,
-                accuracy: pos.coords.accuracy,
-                heading: (typeof pos.coords.heading === 'number' && pos.coords.heading >= 0) ? pos.coords.heading : null,
-              });
-              if (typeof pos.coords.heading === 'number' && pos.coords.heading >= 0) {
-                setUserHeading(pos.coords.heading);
+        if (needsContinuousTracking) {
+          browserWatchId = navigator.geolocation.watchPosition(
+            (pos) => {
+              if (isMounted && pos.coords) {
+                pushThrottledLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.coords.heading, false);
+                if (typeof pos.coords.heading === 'number' && pos.coords.heading >= 0) {
+                  pushThrottledHeading(pos.coords.heading);
+                }
               }
-            }
-          },
-          (err) => console.warn('Geolocation watch error:', err),
-          { enableHighAccuracy: true, timeout: 10000, maximumAge: 1000 }
-        );
+            },
+            () => {},
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 3000 }
+          );
 
-        if (typeof window !== 'undefined' && window.addEventListener) {
-          const handleOrientation = (e) => {
-            if (!isMounted) return;
-            let heading = null;
-            if (typeof e.webkitCompassHeading === 'number') {
-              heading = e.webkitCompassHeading;
-            } else if (typeof e.alpha === 'number') {
-              heading = (360 - e.alpha) % 360;
-            }
-            if (heading !== null && !isNaN(heading)) {
-              setUserHeading(heading);
-            }
-          };
-          window.addEventListener('deviceorientation', handleOrientation);
+          if (typeof window !== 'undefined' && window.addEventListener) {
+            webOrientationHandler = (e) => {
+              if (!isMounted) return;
+              let heading = null;
+              if (typeof e.webkitCompassHeading === 'number') {
+                heading = e.webkitCompassHeading;
+              } else if (typeof e.alpha === 'number') {
+                heading = (360 - e.alpha) % 360;
+              }
+              if (heading !== null && !isNaN(heading)) {
+                pushThrottledHeading(heading);
+              }
+            };
+            window.addEventListener('deviceorientation', webOrientationHandler);
+          }
         }
         return;
       }
 
       // Mode Native (iOS / Android)
       try {
+        if (!needsFreshSingleFix && lastLocationFetchTimeRef.current > 0) {
+          return;
+        }
         const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted') {
-          const initialLoc = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.Highest,
-          });
-          if (isMounted && initialLoc && initialLoc.coords) {
-            setUserLocation({
-              lat: initialLoc.coords.latitude,
-              lng: initialLoc.coords.longitude,
-              accuracy: initialLoc.coords.accuracy,
-              heading: (typeof initialLoc.coords.heading === 'number' && initialLoc.coords.heading >= 0) ? initialLoc.coords.heading : null,
-            });
-            if (typeof initialLoc.coords.heading === 'number' && initialLoc.coords.heading >= 0) {
-              setUserHeading(initialLoc.coords.heading);
-            }
-          }
+        if (status !== 'granted' || !isMounted) return;
 
+        // 1. Ambil posisi terakhir dari cache OS (instan & 0% beban GPS) bila belum ada lokasi
+        if (lastLocationFetchTimeRef.current === 0 && typeof Location.getLastKnownPositionAsync === 'function') {
+          try {
+            const lastKnown = await Location.getLastKnownPositionAsync({});
+            if (isMounted && lastKnown && lastKnown.coords) {
+              pushThrottledLocation(lastKnown.coords.latitude, lastKnown.coords.longitude, lastKnown.coords.accuracy, lastKnown.coords.heading, true);
+            }
+          } catch (e) {}
+        }
+
+        // 2. Jika butuh lokasi segar (Daftar Tagihan / Edit Maps / Rute Tagihan) dan cache sudah > 45 detik, ambil 1x fix
+        if (needsFreshSingleFix && (isLocStale || lastLocationFetchTimeRef.current === 0)) {
+          try {
+            const singleLoc = await Location.getCurrentPositionAsync({
+              accuracy: needsContinuousTracking ? Location.Accuracy.High : Location.Accuracy.Balanced,
+            });
+            if (isMounted && singleLoc && singleLoc.coords) {
+              pushThrottledLocation(singleLoc.coords.latitude, singleLoc.coords.longitude, singleLoc.coords.accuracy, singleLoc.coords.heading, true);
+              if (typeof singleLoc.coords.heading === 'number' && singleLoc.coords.heading >= 0) {
+                pushThrottledHeading(singleLoc.coords.heading);
+              }
+            }
+          } catch (e) {}
+        }
+
+        // 3. Sensor kontinu GPS + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
+        if (needsContinuousTracking && isMounted) {
           subscription = await Location.watchPositionAsync(
             {
-              accuracy: Location.Accuracy.BestForNavigation || Location.Accuracy.Highest,
-              timeInterval: 1000,
-              distanceInterval: 1,
+              accuracy: Location.Accuracy.Balanced || Location.Accuracy.High,
+              timeInterval: 3000,
+              distanceInterval: 5,
             },
             (loc) => {
               if (isMounted && loc && loc.coords) {
-                setUserLocation({
-                  lat: loc.coords.latitude,
-                  lng: loc.coords.longitude,
-                  accuracy: loc.coords.accuracy,
-                  heading: (typeof loc.coords.heading === 'number' && loc.coords.heading >= 0) ? loc.coords.heading : null,
-                });
+                pushThrottledLocation(loc.coords.latitude, loc.coords.longitude, loc.coords.accuracy, loc.coords.heading, false);
                 if (typeof loc.coords.heading === 'number' && loc.coords.heading >= 0) {
-                  setUserHeading(loc.coords.heading);
+                  pushThrottledHeading(loc.coords.heading);
                 }
               }
             }
           );
 
-          // Track compass heading jika sensor magnetometer tersedia
           try {
             if (typeof Location.watchHeadingAsync === 'function') {
               headingSubscription = await Location.watchHeadingAsync((h) => {
                 if (!isMounted || !h) return;
                 if (typeof h.trueHeading === 'number' && h.trueHeading >= 0) {
-                  setUserHeading(h.trueHeading);
+                  pushThrottledHeading(h.trueHeading);
                 } else if (typeof h.magHeading === 'number' && h.magHeading >= 0) {
-                  setUserHeading(h.magHeading);
+                  pushThrottledHeading(h.magHeading);
                 }
               });
             }
           } catch (hErr) {
-            console.log('Compass heading unavailable, using GPS heading:', hErr);
+            // Kompas tidak tersedia, gunakan heading GPS
           }
         }
       } catch (e) {
@@ -2356,12 +2426,15 @@ function MainApp() {
       }
     }
 
-    startRealtimeTracking();
+    manageLocationSensors();
 
     return () => {
       isMounted = false;
       if (subscription && subscription.remove) {
         subscription.remove();
+      }
+      if (webOrientationHandler && typeof window !== 'undefined' && window.removeEventListener) {
+        window.removeEventListener('deviceorientation', webOrientationHandler);
       }
       if (headingSubscription && headingSubscription.remove) {
         headingSubscription.remove();
@@ -2370,16 +2443,22 @@ function MainApp() {
         navigator.geolocation.clearWatch(browserWatchId);
       }
     };
-  }, []);
+  }, [currentScreen, isAppActive]);
 
-  // Baca jarak kordinat pelanggan dari lokasi saya sesuai rute jalan yang akan dilewati (bukan garis lurus)
+  // Baca jarak kordinat pelanggan sesuai rute jalan HANYA saat berada di layar 'daftar_tagihan' & periode aktif (hemat CPU, jaringan & anti-panas)
   useEffect(() => {
+    if (currentScreen !== 'daftar_tagihan' || !isAppActive) return;
     if (!userLocation || typeof userLocation.lat !== 'number' || typeof userLocation.lng !== 'number' || isNaN(userLocation.lat) || isNaN(userLocation.lng)) return;
     if (!daftarTagihanPelanggan || !Array.isArray(daftarTagihanPelanggan) || daftarTagihanPelanggan.length === 0) return;
+
+    // Kuantisasi lokasi awal per ~150m agar tidak memicu request HTTP berulang saat GPS sedikit bergeser
+    const qLat = (Math.round(userLocation.lat * 700) / 700).toFixed(4);
+    const qLng = (Math.round(userLocation.lng * 700) / 700).toFixed(4);
 
     const targets = [];
     daftarTagihanPelanggan.forEach((t) => {
       if (!t) return;
+      if (t.periodeBulan !== selectedMonth || String(t.periodeTahun) !== String(selectedYear)) return;
       const coords = parseCustomerCoords(t);
       if (
         coords &&
@@ -2390,7 +2469,7 @@ function MainApp() {
       ) {
         const id = t.tagihanId || t.id;
         if (id) {
-          const cacheKey = `${userLocation.lat.toFixed(4)},${userLocation.lng.toFixed(4)}_${coords.lat.toFixed(4)},${coords.lng.toFixed(4)}`;
+          const cacheKey = `${qLat},${qLng}_${coords.lat.toFixed(4)},${coords.lng.toFixed(4)}`;
           targets.push({ id, coords, cacheKey });
         }
       }
@@ -2414,7 +2493,9 @@ function MainApp() {
 
     if (toFetch.length === 0) return;
 
-    // Ambil maksimal 25 item agar URL OSRM tidak melampaui limit GET server
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let isCancelled = false;
+
     const fetchChunk = toFetch.slice(0, 25);
     const coordsQuery = [
       `${userLocation.lng},${userLocation.lat}`,
@@ -2423,12 +2504,16 @@ function MainApp() {
 
     const url = `https://router.project-osrm.org/table/v1/driving/${coordsQuery}?sources=0&annotations=distance`;
 
-    fetch(url)
+    fetch(url, controller ? { signal: controller.signal } : undefined)
       .then((res) => res.json())
       .then((data) => {
+        if (isCancelled) return;
         if (data && data.code === 'Ok' && data.distances && data.distances[0]) {
           const distances = data.distances[0];
           const fetchedMap = {};
+          if (roadDistanceCacheRef.current.size > 200) {
+            roadDistanceCacheRef.current.clear();
+          }
           fetchChunk.forEach((t, index) => {
             const meters = distances[index + 1];
             if (typeof meters === 'number' && !isNaN(meters)) {
@@ -2440,10 +2525,15 @@ function MainApp() {
           setRoadDistances((prev) => ({ ...prev, ...fetchedMap }));
         }
       })
-      .catch((err) => {
-        console.warn('Gagal membaca jarak rute jalan OSRM:', err);
-      });
-  }, [userLocation, daftarTagihanPelanggan]);
+      .catch(() => {});
+
+    return () => {
+      isCancelled = true;
+      if (controller) {
+        try { controller.abort(); } catch (e) {}
+      }
+    };
+  }, [currentScreen, isAppActive, selectedMonth, selectedYear, userLocation, daftarTagihanPelanggan]);
 
   // Form: Daftar Tagihan
   if (currentScreen === 'daftar_tagihan') {
@@ -2680,114 +2770,134 @@ function MainApp() {
           )}
         </View>
 
-        {/* Area Scroll: Hanya kartu pelanggan yang merespon scroll */}
-        <ScrollView
-          style={styles.tagihanScrollContainer}
-          contentContainerStyle={[
-            styles.tagihanScrollContent,
-            {
-              paddingBottom: selectedTagihanIds.length > 0
-                ? 24
-                : (Platform.OS === 'android' ? (insets.bottom > 0 ? insets.bottom + 36 : 76) : Math.max(insets.bottom, 16) + 24),
-            },
-          ]}
-          showsVerticalScrollIndicator={false}
-        >
-
-          {tagihanPeriodeIni.length === 0 ? (
-            <View style={styles.tagihanEmptyBox}>
-              <Ionicons name="receipt-outline" size={38} color="#94A3B8" />
-              <Text style={styles.tagihanEmptyTitle}>Belum Ada Tagihan di Periode Ini</Text>
-              <Text style={styles.tagihanEmptyDesc}>
-                Belum ada data pelanggan yang ditransfer ke periode {MONTH_NAMES[selectedMonth]} {selectedYear}. Tekan icon "+" pada Data Pelanggan untuk mentransfer pelanggan ke periode ini.
-              </Text>
-              <View style={styles.tagihanEmptyActions}>
-                <TouchableOpacity
-                  style={styles.bukaDataPelangganBtn}
-                  onPress={() => setCurrentScreen('data_pelanggan')}
-                  activeOpacity={0.8}
-                >
-                  <Ionicons name="people-outline" size={15} color="#07326E" style={{ marginRight: 6 }} />
-                  <Text style={styles.bukaDataPelangganBtnText}>Buka Data Pelanggan</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.bukaDataPelangganBtn, { backgroundColor: '#EAF1FB', borderColor: '#BFDBFE' }]}
-                  onPress={() => {
-                    setModalYear(selectedYear);
-                    setPeriodModalMode('view_tagihan');
-                    setPeriodModalVisible(true);
-                  }}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.bukaDataPelangganBtnText}>Pilih Periode Lain</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          ) : currentTabList.length === 0 ? (
-            tagihanTab === 'sukses' ? (
+        {/* Area Daftar Kartu Tagihan (Virtualisasi FlatList untuk performa ringan & anti-panas pada ratusan data) */}
+        {tagihanPeriodeIni.length === 0 || currentTabList.length === 0 || filteredTagihanPeriodeIni.length === 0 ? (
+          <ScrollView
+            style={styles.tagihanScrollContainer}
+            contentContainerStyle={[
+              styles.tagihanScrollContent,
+              {
+                paddingBottom: selectedTagihanIds.length > 0
+                  ? 24
+                  : (Platform.OS === 'android' ? (insets.bottom > 0 ? insets.bottom + 36 : 76) : Math.max(insets.bottom, 16) + 24),
+              },
+            ]}
+            showsVerticalScrollIndicator={false}
+          >
+            {tagihanPeriodeIni.length === 0 ? (
               <View style={styles.tagihanEmptyBox}>
-                <Ionicons name="checkmark-done-circle-outline" size={38} color="#94A3B8" />
-                <Text style={styles.tagihanEmptyTitle}>Belum Ada Tagihan Terkirim</Text>
+                <Ionicons name="receipt-outline" size={38} color="#94A3B8" />
+                <Text style={styles.tagihanEmptyTitle}>Belum Ada Tagihan di Periode Ini</Text>
                 <Text style={styles.tagihanEmptyDesc}>
-                  Ceklis tanda centang pada kartu pelanggan di Daftar Tagihan periode {MONTH_NAMES[selectedMonth]} {selectedYear} untuk memindahkannya ke sini.
+                  Belum ada data pelanggan yang ditransfer ke periode {MONTH_NAMES[selectedMonth]} {selectedYear}. Tekan icon "+" pada Data Pelanggan untuk mentransfer pelanggan ke periode ini.
                 </Text>
-              </View>
-            ) : (
-              <View style={styles.tagihanEmptyBox}>
-                <Ionicons name="checkmark-done-circle" size={38} color="#10B981" />
-                <Text style={styles.tagihanEmptyTitle}>Semua Tagihan Sudah Selesai</Text>
-                <Text style={styles.tagihanEmptyDesc}>
-                  Seluruh pelanggan pada periode {MONTH_NAMES[selectedMonth]} {selectedYear} telah ditandai selesai.
-                </Text>
-                {listTagihanSukses.length > 0 && (
+                <View style={styles.tagihanEmptyActions}>
                   <TouchableOpacity
-                    style={[styles.bukaDataPelangganBtn, { backgroundColor: '#FFFFFF', borderColor: '#059669', borderWidth: 1.2, marginTop: 14 }]}
+                    style={styles.bukaDataPelangganBtn}
+                    onPress={() => setCurrentScreen('data_pelanggan')}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="people-outline" size={15} color="#07326E" style={{ marginRight: 6 }} />
+                    <Text style={styles.bukaDataPelangganBtnText}>Buka Data Pelanggan</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.bukaDataPelangganBtn, { backgroundColor: '#EAF1FB', borderColor: '#BFDBFE' }]}
                     onPress={() => {
-                      setTagihanSearchQuery('');
-                      setSelectedTagihanIds([]);
-                      setTagihanTab('sukses');
+                      setModalYear(selectedYear);
+                      setPeriodModalMode('view_tagihan');
+                      setPeriodModalVisible(true);
                     }}
                     activeOpacity={0.8}
                   >
-                    <Ionicons name="checkmark-circle" size={15} color="#047857" style={{ marginRight: 6 }} />
-                    <Text style={[styles.bukaDataPelangganBtnText, { color: '#047857' }]}>
-                      Buka Tagihan Terkirim ({listTagihanSukses.length})
-                    </Text>
+                    <Text style={styles.bukaDataPelangganBtnText}>Pilih Periode Lain</Text>
                   </TouchableOpacity>
-                )}
+                </View>
               </View>
-            )
-          ) : filteredTagihanPeriodeIni.length === 0 ? (
-            <View style={styles.tagihanEmptyBox}>
-              <Ionicons name="search-outline" size={38} color="#94A3B8" />
-              <Text style={styles.tagihanEmptyTitle}>Tagihan Tidak Ditemukan</Text>
-              <Text style={styles.tagihanEmptyDesc}>
-                Tidak ada tagihan yang cocok dengan Nomor SMB "{tagihanSearchQuery}".
-              </Text>
-              <TouchableOpacity
-                style={[styles.bukaDataPelangganBtn, { marginTop: 14 }]}
-                onPress={() => setTagihanSearchQuery('')}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="close-circle-outline" size={15} color="#07326E" style={{ marginRight: 6 }} />
-                <Text style={styles.bukaDataPelangganBtnText}>Reset Pencarian</Text>
-              </TouchableOpacity>
-            </View>
-          ) : (
-            <View style={styles.tagihanListWrap}>
-              {filteredTagihanPeriodeIni.map((tagihan, index) => {
-                const itemKey = tagihan.tagihanId || tagihan.id || `tgh-${index}`;
-                const isExpanded = expandedTagihanId === itemKey;
-                const isItemSelected = selectedTagihanSet.has(itemKey);
-                return (
-                  <View
-                    key={itemKey}
-                    style={[
-                      styles.pelangganItemCard,
-                      tagihanTab !== 'sukses' && isItemSelected && styles.pelangganItemCardSelected,
-                      tagihan.isSelesai && styles.pelangganItemCardSelesai,
-                    ]}
-                  >
+            ) : currentTabList.length === 0 ? (
+              tagihanTab === 'sukses' ? (
+                <View style={styles.tagihanEmptyBox}>
+                  <Ionicons name="checkmark-done-circle-outline" size={38} color="#94A3B8" />
+                  <Text style={styles.tagihanEmptyTitle}>Belum Ada Tagihan Terkirim</Text>
+                  <Text style={styles.tagihanEmptyDesc}>
+                    Ceklis tanda centang pada kartu pelanggan di Daftar Tagihan periode {MONTH_NAMES[selectedMonth]} {selectedYear} untuk memindahkannya ke sini.
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.tagihanEmptyBox}>
+                  <Ionicons name="checkmark-done-circle" size={38} color="#10B981" />
+                  <Text style={styles.tagihanEmptyTitle}>Semua Tagihan Sudah Selesai</Text>
+                  <Text style={styles.tagihanEmptyDesc}>
+                    Seluruh pelanggan pada periode {MONTH_NAMES[selectedMonth]} {selectedYear} telah ditandai selesai.
+                  </Text>
+                  {listTagihanSukses.length > 0 && (
+                    <TouchableOpacity
+                      style={[styles.bukaDataPelangganBtn, { backgroundColor: '#FFFFFF', borderColor: '#059669', borderWidth: 1.2, marginTop: 14 }]}
+                      onPress={() => {
+                        setTagihanSearchQuery('');
+                        setSelectedTagihanIds([]);
+                        setTagihanTab('sukses');
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="checkmark-circle" size={15} color="#047857" style={{ marginRight: 6 }} />
+                      <Text style={[styles.bukaDataPelangganBtnText, { color: '#047857' }]}>
+                        Buka Tagihan Terkirim ({listTagihanSukses.length})
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )
+            ) : (
+              <View style={styles.tagihanEmptyBox}>
+                <Ionicons name="search-outline" size={38} color="#94A3B8" />
+                <Text style={styles.tagihanEmptyTitle}>Tagihan Tidak Ditemukan</Text>
+                <Text style={styles.tagihanEmptyDesc}>
+                  Tidak ada tagihan yang cocok dengan Nomor SMB "{tagihanSearchQuery}".
+                </Text>
+                <TouchableOpacity
+                  style={[styles.bukaDataPelangganBtn, { marginTop: 14 }]}
+                  onPress={() => setTagihanSearchQuery('')}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="close-circle-outline" size={15} color="#07326E" style={{ marginRight: 6 }} />
+                  <Text style={styles.bukaDataPelangganBtnText}>Reset Pencarian</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </ScrollView>
+        ) : (
+          <FlatList
+            data={filteredTagihanPeriodeIni}
+            keyExtractor={(tagihan, index) => String(tagihan.tagihanId || tagihan.id || `tgh-${index}`)}
+            style={styles.tagihanScrollContainer}
+            contentContainerStyle={[
+              styles.tagihanScrollContent,
+              {
+                paddingBottom: selectedTagihanIds.length > 0
+                  ? 24
+                  : (Platform.OS === 'android' ? (insets.bottom > 0 ? insets.bottom + 36 : 76) : Math.max(insets.bottom, 16) + 24),
+              },
+            ]}
+            showsVerticalScrollIndicator={false}
+            initialNumToRender={12}
+            maxToRenderPerBatch={10}
+            windowSize={5}
+            removeClippedSubviews={Platform.OS === 'android'}
+            keyboardShouldPersistTaps="handled"
+            ItemSeparatorComponent={() => <View style={{ height: 7 }} />}
+            extraData={`${expandedTagihanId || ''}_${selectedTagihanIds.length}_${tagihanTab}`}
+            renderItem={({ item: tagihan, index }) => {
+              const itemKey = tagihan.tagihanId || tagihan.id || `tgh-${index}`;
+              const isExpanded = expandedTagihanId === itemKey;
+              const isItemSelected = selectedTagihanSet.has(itemKey);
+              return (
+                <View
+                  style={[
+                    styles.pelangganItemCard,
+                    tagihanTab !== 'sukses' && isItemSelected && styles.pelangganItemCardSelected,
+                    tagihan.isSelesai && styles.pelangganItemCardSelesai,
+                  ]}
+                >
                     {/* Baris 1: No. SMB & Nama Pelanggan di Baris Satu, Estimasi Jarak di Kanan (Tanpa Chevron & Tanpa Icon Sampah) */}
                     <View style={styles.pelangganItemRow1}>
                       <View style={styles.pelangganItemRow1Left}>
@@ -2975,12 +3085,11 @@ function MainApp() {
                         </View>
                       </View>
                     ) : null}
-                  </View>
-                );
-              })}
-            </View>
-          )}
-        </ScrollView>
+                </View>
+              );
+            }}
+          />
+        )}
 
         {/* Bar Tindakan Kolektif Tagihan (Muncul jika ada data yang diceklist di tab daftar tagihan) */}
         {tagihanTab !== 'sukses' && selectedTagihanIds.length > 0 && (
@@ -3113,6 +3222,7 @@ function MainApp() {
         <View style={styles.mapScreenContainer}>
           <MapViewer
             key={`rute-${selectedMonth}-${selectedYear}-${rutePelanggan.length}`}
+            periodKey={`${selectedMonth}-${selectedYear}`}
             userLocation={userLocation}
             userHeading={userHeading}
             customers={rutePelanggan}
@@ -3613,6 +3723,11 @@ function MainApp() {
         {/* Interactive Google Maps Picker */}
         <View style={styles.mapScreenContainer}>
           <MapPicker
+            key={
+              isEditingCustomer
+                ? `picker-edit-${editingPelangganForMap.tagihanId || editingPelangganForMap.id || editingPelangganForMap.noSmb || 'cust'}`
+                : 'picker-manual'
+            }
             initialCoords={
               isEditingCustomer
                 ? (parseCustomerCoords(editingPelangganForMap) || userLocation || { lat: -7.1539, lng: 112.6561 })

@@ -9,9 +9,16 @@ export function getPickerMapHtml(initialCoords) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Pilih Titik Alamat Rumah - Google Maps</title>
   
-  <!-- Leaflet CSS & JS -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <!-- Leaflet CSS & JS (Multi-CDN Failover) -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" onerror="this.onerror=null;this.href='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css';" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    if (typeof L === 'undefined') {
+      document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"><\\/script>');
+    }
+  </script>
+  <!-- Leaflet Rotate Plugin (Dukungan Rotasi 2 Jari Penuh) -->
+  <script src="https://unpkg.com/leaflet-rotate@0.5.2/dist/leaflet-rotate.js" onerror="this.onerror=null;var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/leaflet-rotate@0.5.2/dist/leaflet-rotate.js';document.head.appendChild(s);"></script>
 
   <style>
     * {
@@ -25,6 +32,13 @@ export function getPickerMapHtml(initialCoords) {
       height: 100%;
       overflow: hidden;
       background-color: #e5e7eb;
+      touch-action: none;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    .leaflet-rotate-pane {
+      will-change: transform;
     }
 
     /* Top Search & Controls */
@@ -146,14 +160,13 @@ export function getPickerMapHtml(initialCoords) {
       top: 76px;
       left: 12px;
       z-index: 999;
-      background: rgba(15, 23, 42, 0.85);
+      background: rgba(15, 23, 42, 0.88);
       color: #ffffff;
       font-size: 11.5px;
       font-weight: 600;
       padding: 6px 12px;
       border-radius: 20px;
-      backdrop-filter: blur(4px);
-      box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      box-shadow: 0 2px 6px rgba(0,0,0,0.18);
       display: flex;
       align-items: center;
       gap: 5px;
@@ -322,25 +335,275 @@ export function getPickerMapHtml(initialCoords) {
     let currentLng = ${initLng};
     let currentLayerIndex = 0;
 
-    // 1. Initialize Map
-    const map = L.map('map', {
+    if (typeof L !== 'undefined') {
+      L.version = '1.9.3';
+    }
+
+    const hasRotate = typeof L !== 'undefined' && typeof L.Map !== 'undefined' && typeof L.Map.prototype.setBearing === 'function';
+
+    // Patch Rotasi 2 Jari & Pinch-Zoom Kontinu Halus (Anti-Hentakan)
+    try {
+      if (hasRotate && L.Map && L.Map.prototype._setBearing) {
+        const origSetBearing = L.Map.prototype._setBearing;
+        L.Map.prototype._setBearing = function(theta, mapCenter) {
+          if (this._pitch) {
+            return origSetBearing.apply(this, arguments);
+          }
+          const bearing = L.Util.wrapNum(theta, [0, 360]) * (Math.PI / 180);
+          const center = this._getPixelCenter();
+          const oldPos = this._getRotatePanePos().rotateFrom(-this._bearing, center);
+          const newPos = oldPos.rotateFrom(bearing, center);
+          this._pivot = center;
+          this._bearing = bearing;
+          this._rotatePanePos = newPos;
+          L.DomUtil.setPosition(this._rotatePane, oldPos, bearing, center);
+          delete this._lastCenter;
+          if (mapCenter) {
+            this._pixelOrigin = this.project(mapCenter, this._zoom)
+              .subtract(this.containerPointToLayerPoint(this.getSize().divideBy(2)))
+              .round();
+          }
+          this.fire('rotate');
+        };
+      }
+
+      if (hasRotate && L.Map && L.Map.TouchGestures) {
+        L.Map.TouchGestures.include({
+          _onTouchStart: function(e) {
+            const map = this._map;
+            if (!e.touches || e.touches.length !== 2 || map._animatingZoom || this._active) {
+              return;
+            }
+            const rect = map.getContainer().getBoundingClientRect();
+            const p1 = new L.Point(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top);
+            const p2 = new L.Point(e.touches[1].clientX - rect.left, e.touches[1].clientY - rect.top);
+            const vx = p1.x - p2.x;
+            const vy = p1.y - p2.y;
+            const dist = Math.hypot(vx, vy);
+            if (dist < 10) return;
+
+            map._stop();
+            if (typeof map._stopPitchBearingAnimation === 'function') {
+              map._stopPitchBearingAnimation();
+            }
+            if (map.dragging && map.dragging.enabled()) {
+              map.dragging.disable();
+              this._reenableDragging = true;
+            } else {
+              this._reenableDragging = false;
+            }
+
+            this._active = true;
+            this._moved = false;
+            this._didRotate = false;
+            this._didZoom = false;
+            this._startDist = dist;
+            this._startAngle = Math.atan2(vy, vx);
+            this._startBearing = map.getBearing();
+            this._startZoom = map.getZoom();
+            this._centerPoint = map.getSize().divideBy(2);
+            this._startCenter = map.getCenter();
+            this._pinchStartLatLng = map.containerPointToLatLng(p1.add(p2).divideBy(2));
+            this._center = this._startCenter;
+            this._zoom = this._startZoom;
+            this._pinchBaseScale = 1;
+            this._isPinchZooming = false;
+            this._rotateStartedFired = false;
+            this._animRequest = null;
+            this._pendingBearing = null;
+            this._pendingZoom = null;
+            this._pendingCenter = null;
+
+            L.DomEvent.on(document, 'touchmove', this._onTouchMove, this);
+            L.DomEvent.on(document, 'touchend touchcancel', this._onTouchEnd, this);
+            L.DomEvent.preventDefault(e);
+          },
+
+          _onTouchMove: function(e) {
+            if (!this._active || !e.touches || e.touches.length !== 2) return;
+            const map = this._map;
+            const rect = map.getContainer().getBoundingClientRect();
+            const p1 = new L.Point(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top);
+            const p2 = new L.Point(e.touches[1].clientX - rect.left, e.touches[1].clientY - rect.top);
+            const vx = p1.x - p2.x;
+            const vy = p1.y - p2.y;
+            const dist = Math.hypot(vx, vy);
+            if (dist < 10) return;
+
+            const mid = p1.add(p2).divideBy(2);
+            let nextBearing = null;
+
+            if (this.rotate) {
+              const angle = Math.atan2(vy, vx);
+              const deltaDeg = (angle - this._startAngle) * (180 / Math.PI);
+              if (!this._didRotate && Math.abs(deltaDeg) >= 2.0) {
+                this._didRotate = true;
+                if (!this._rotateStartedFired) {
+                  this._rotateStartedFired = true;
+                  map.fire('rotatestart');
+                }
+              }
+              if (this._didRotate) {
+                nextBearing = this._startBearing + deltaDeg;
+                this._moved = true;
+              }
+            }
+
+            let nextZoom = null;
+            let nextCenter = null;
+            if (this.zoom) {
+              const rawScale = dist / this._startDist;
+              const zoomThreshold = this._didRotate ? 0.07 : 0.03;
+              if (!this._isPinchZooming && Math.abs(rawScale - 1) >= zoomThreshold) {
+                this._isPinchZooming = true;
+                this._pinchBaseScale = rawScale;
+                this._startZoom = map.getZoom();
+                this._pinchStartLatLng = map.containerPointToLatLng(mid);
+                this._didZoom = true;
+                map._moveStart(true, false);
+              }
+              if (this._isPinchZooming) {
+                const effectiveScale = rawScale / this._pinchBaseScale;
+                const minZ = map.getMinZoom();
+                const maxZ = map.getMaxZoom();
+                let z = map.getScaleZoom(effectiveScale, this._startZoom);
+                if (z < minZ) z = minZ;
+                if (z > maxZ) z = maxZ;
+                nextZoom = z;
+
+                const bearingRad = (nextBearing !== null ? L.Util.wrapNum(nextBearing, [0, 360]) : map.getBearing()) * (Math.PI / 180);
+                const delta = mid.subtract(this._centerPoint);
+                const rotatedDelta = delta.rotate(-bearingRad);
+                nextCenter = map.unproject(map.project(this._pinchStartLatLng, nextZoom).subtract(rotatedDelta), nextZoom);
+
+                this._zoom = nextZoom;
+                this._center = nextCenter;
+                this._moved = true;
+              }
+            }
+
+            this._pendingBearing = nextBearing;
+            this._pendingZoom = nextZoom;
+            this._pendingCenter = nextCenter;
+
+            if (!this._animRequest) {
+              const self = this;
+              this._animRequest = L.Util.requestAnimFrame(function() {
+                self._animRequest = null;
+                if (!self._active) return;
+                if (self._pendingBearing !== null) {
+                  map.setBearing(self._pendingBearing);
+                }
+                if (self._pendingZoom !== null && self._pendingCenter) {
+                  map._move(self._pendingCenter, self._pendingZoom, { pinch: true, round: false });
+                }
+              });
+            }
+
+            L.DomEvent.preventDefault(e);
+          },
+
+          _onTouchEnd: function(e) {
+            if (!this._active) return;
+            if (e && e.touches && e.touches.length >= 2) return;
+
+            const map = this._map;
+            const didRotate = this._didRotate;
+            const didZoom = this._didZoom;
+            const finalBearing = this._pendingBearing;
+            const finalCenter = this._center || this._startCenter;
+            const finalZoom = this._zoom;
+
+            if (this._animRequest) {
+              L.Util.cancelAnimFrame(this._animRequest);
+              this._animRequest = null;
+            }
+
+            this._active = false;
+            this._moved = false;
+            this._didRotate = false;
+            this._didZoom = false;
+            this._isPinchZooming = false;
+            this._pendingBearing = null;
+            this._pendingZoom = null;
+            this._pendingCenter = null;
+
+            L.DomEvent.off(document, 'touchmove', this._onTouchMove, this);
+            L.DomEvent.off(document, 'touchend touchcancel', this._onTouchEnd, this);
+
+            if (this._reenableDragging && map.dragging) {
+              map.dragging.enable();
+            }
+
+            if (didRotate && finalBearing !== null) {
+              map.setBearing(finalBearing);
+            }
+
+            if (didZoom) {
+              map._move(finalCenter, finalZoom, undefined, false);
+              map._moveEnd(true);
+            }
+            if (didRotate) {
+              map.fire('rotateend');
+              if (!didZoom) {
+                setTimeout(function() {
+                  try {
+                    const activeTile = tileLayers[currentLayerIndex];
+                    if (activeTile && typeof activeTile._update === 'function') {
+                      activeTile._update();
+                    }
+                  } catch (err) {}
+                }, 40);
+              }
+            }
+          }
+        });
+      }
+    } catch (e) {
+      console.warn('Picker rotate patch error:', e);
+    }
+
+    // 1. Initialize Map (Dukungan Rotasi 2 Jari + Zoom Kontinu Halus)
+    const mapOptions = {
       center: [currentLat, currentLng],
       zoom: 17,
       zoomControl: false,
-    });
+      attributionControl: false,
+      zoomSnap: 0,
+      zoomDelta: 0.5,
+      fadeAnimation: false,
+      bounceAtZoomLimits: false,
+      inertia: true,
+      touchZoom: true,
+      tap: false,
+    };
 
-    // 2. Tile Layers: Google Maps Standard & Satellite
-    const googleRoadmap = L.tileLayer('https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', {
+    if (hasRotate) {
+      mapOptions.rotate = true;
+      mapOptions.touchRotate = true;
+      mapOptions.rotateControl = false;
+      mapOptions.bearing = 0;
+    }
+
+    const map = L.map('map', mapOptions);
+
+    // 2. Tile Layers: Google Maps Standard & Satellite (Ringan & Multi-Subdomain)
+    const tileOpts = {
       maxZoom: 21,
-      attribution: '&copy; Google Maps'
-    });
-    const googleHybrid = L.tileLayer('https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
-      maxZoom: 21,
-      attribution: '&copy; Google Maps Satellite'
-    });
+      subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+      updateWhenZooming: false,
+      updateWhenIdle: true,
+      keepBuffer: 2,
+      detectRetina: false,
+    };
+    const googleRoadmap = L.tileLayer('https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', tileOpts);
+    const googleHybrid = L.tileLayer('https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', tileOpts);
     const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
+      updateWhenZooming: false,
+      updateWhenIdle: true,
+      keepBuffer: 2,
+      detectRetina: false,
     });
 
     const tileLayers = [googleRoadmap, googleHybrid, osmLayer];
