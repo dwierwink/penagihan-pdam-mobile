@@ -2259,6 +2259,8 @@ function MainApp() {
     let webOrientationHandler = null;
     let lastLocUpdate = null;
     let lastLocTime = 0;
+    let lastGoodAccuracy = 999;
+    let lastGoodAccuracyTime = 0;
     let lastHeadingUpdate = null;
     let lastHeadingTime = 0;
 
@@ -2269,13 +2271,24 @@ function MainApp() {
       currentScreen === 'rute_tagihan';
 
     const pushThrottledLocation = (lat, lng, accuracy, heading, force = false) => {
-      if (!isMounted || typeof lat !== 'number' || typeof lng !== 'number') return;
+      if (!isMounted || typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) return;
+      if (lat === 0 && lng === 0) return;
+
       const now = Date.now();
-      if (!force && lastLocUpdate) {
+      const acc = (typeof accuracy === 'number' && !isNaN(accuracy) && accuracy > 0) ? accuracy : 999;
+
+      // Filter anti-loncatan GPS: tolak sinyal seluler/Wi-Fi meleset (> 45m) jika baru saja mendapat fix satelit akurat (<= 25m)
+      if (!force && lastLocUpdate && lastGoodAccuracy <= 25 && (now - lastGoodAccuracyTime) < 15000 && acc > 45) {
+        return;
+      }
+
+      const isAccuracyImproved = lastLocUpdate && acc < lastGoodAccuracy - 2;
+
+      if (!force && !isAccuracyImproved && lastLocUpdate) {
         const dLat = Math.abs(lastLocUpdate.lat - lat);
         const dLng = Math.abs(lastLocUpdate.lng - lng);
-        const minDeltaDeg = needsContinuousTracking ? 0.000010 : 0.000035;
-        const minIntervalMs = needsContinuousTracking ? 800 : 2500;
+        const minDeltaDeg = needsContinuousTracking ? 0.000008 : 0.000035;
+        const minIntervalMs = needsContinuousTracking ? 700 : 2500;
         const maxQuietMs = needsContinuousTracking ? 2500 : 6000;
         if (dLat < minDeltaDeg && dLng < minDeltaDeg && (now - lastLocTime) < maxQuietMs) {
           return;
@@ -2284,13 +2297,18 @@ function MainApp() {
           return;
         }
       }
+
+      if (acc <= 35 || !lastLocUpdate || (now - lastGoodAccuracyTime) >= 15000) {
+        lastGoodAccuracy = acc;
+        lastGoodAccuracyTime = now;
+      }
       lastLocUpdate = { lat, lng };
       lastLocTime = now;
       lastLocationFetchTimeRef.current = now;
       setUserLocation({
         lat,
         lng,
-        accuracy,
+        accuracy: acc < 999 ? acc : 15,
         heading: (typeof heading === 'number' && heading >= 0) ? heading : null,
       });
     };
@@ -2366,21 +2384,26 @@ function MainApp() {
         const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== 'granted' || !isMounted) return;
 
-        // 1. Ambil posisi terakhir dari cache OS (instan & 0% beban GPS) bila belum ada lokasi
+        // 1. Ambil posisi terakhir dari cache OS HANYA jika masih segar (<= 30 detik) dan akurat (<= 50 meter)
         if (lastLocationFetchTimeRef.current === 0 && typeof Location.getLastKnownPositionAsync === 'function') {
           try {
-            const lastKnown = await Location.getLastKnownPositionAsync({});
+            const lastKnown = await Location.getLastKnownPositionAsync({
+              maxAge: 30000,
+              requiredAccuracy: 50,
+            });
             if (isMounted && lastKnown && lastKnown.coords) {
               pushThrottledLocation(lastKnown.coords.latitude, lastKnown.coords.longitude, lastKnown.coords.accuracy, lastKnown.coords.heading, true);
             }
           } catch (e) {}
         }
 
-        // 2. Jika butuh lokasi segar (Daftar Tagihan / Edit Maps / Rute Tagihan) dan cache sudah > 45 detik, ambil 1x fix
-        if (needsFreshSingleFix && (isLocStale || lastLocationFetchTimeRef.current === 0)) {
+        // 2. Ambil fix GPS satelit segar (BestForNavigation di Rute Tagihan agar 100% akurat sesuai posisi asli)
+        if (needsFreshSingleFix && (needsContinuousTracking || isLocStale || lastLocationFetchTimeRef.current === 0)) {
           try {
             const singleLoc = await Location.getCurrentPositionAsync({
-              accuracy: needsContinuousTracking ? Location.Accuracy.High : Location.Accuracy.Balanced,
+              accuracy: needsContinuousTracking
+                ? (Location.Accuracy.BestForNavigation || Location.Accuracy.Highest)
+                : Location.Accuracy.Balanced,
             });
             if (isMounted && singleLoc && singleLoc.coords) {
               pushThrottledLocation(singleLoc.coords.latitude, singleLoc.coords.longitude, singleLoc.coords.accuracy, singleLoc.coords.heading, true);
@@ -2391,13 +2414,14 @@ function MainApp() {
           } catch (e) {}
         }
 
-        // 3. Sensor kontinu GPS Real-Time + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
+        // 3. Sensor kontinu GPS Satelit Akurasi Tinggi + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
         if (needsContinuousTracking && isMounted) {
           subscription = await Location.watchPositionAsync(
             {
-              accuracy: Location.Accuracy.High || Location.Accuracy.BestForNavigation,
+              accuracy: Location.Accuracy.BestForNavigation || Location.Accuracy.Highest,
               timeInterval: 1000,
-              distanceInterval: 1.5,
+              distanceInterval: 1,
+              mayShowUserSettingsDialog: true,
             },
             (loc) => {
               if (isMounted && loc && loc.coords) {

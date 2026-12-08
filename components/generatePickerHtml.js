@@ -695,7 +695,7 @@ export function getPickerMapHtml(initialCoords) {
           function(err) {
             alert('Tidak dapat mendeteksi lokasi GPS perangkat.');
           },
-          { enableHighAccuracy: true, timeout: 8000 }
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
         );
       }
     }

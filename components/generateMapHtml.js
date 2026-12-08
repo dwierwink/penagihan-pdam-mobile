@@ -1,6 +1,15 @@
 export function getMapHtml(initialCoords, customers = [], periodKey = '') {
-  const initLat = (initialCoords && typeof initialCoords.lat === 'number') ? initialCoords.lat : -7.1539;
-  const initLng = (initialCoords && typeof initialCoords.lng === 'number') ? initialCoords.lng : 112.6561;
+  const hasRealInitGps = Boolean(
+    initialCoords &&
+    typeof initialCoords.lat === 'number' &&
+    typeof initialCoords.lng === 'number' &&
+    !isNaN(initialCoords.lat) &&
+    !isNaN(initialCoords.lng) &&
+    initialCoords.lat !== 0 &&
+    initialCoords.lng !== 0
+  );
+  const initLat = hasRealInitGps ? initialCoords.lat : -7.1539;
+  const initLng = hasRealInitGps ? initialCoords.lng : 112.6561;
   const safePeriodKey = String(periodKey || '').replace(/[^a-zA-Z0-9_-]/g, '');
 
   const parseVal = (v) => {
@@ -272,11 +281,19 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       border-color: #059669;
     }
 
-    /* Marker GPS Saya (Ultra Ringan tanpa memicu repaint seluruh peta) */
+    /* Marker GPS Saya (Tepat di titik koordinat 0,0 dalam _rotatePane: nol geser di segala zoom & rotasi) */
     .gps-ring-container {
+      background: transparent !important;
+      border: none !important;
+      overflow: visible !important;
+      pointer-events: none !important;
+    }
+    .gps-dot-wrap {
+      position: absolute;
+      left: -14px;
+      top: -14px;
       width: 28px;
       height: 28px;
-      position: relative;
       pointer-events: none;
       contain: layout style;
     }
@@ -306,7 +323,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       transform-origin: 8px 27px;
       pointer-events: none;
       display: none;
-      will-change: transform;
     }
 
     /* Pin Pelanggan Terpadu (Titik pin menempel 100% di _rotatePane, label nomor SMB terkunci tegak tidak ikut berputar) */
@@ -456,10 +472,11 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
   <!-- Map Script -->
   <script>
     const PERIOD_KEY = ${JSON.stringify(safePeriodKey)};
+    const HAS_REAL_INIT_GPS = ${hasRealInitGps ? 'true' : 'false'};
     let currentLat = ${startLat};
     let currentLng = ${startLng};
-    let userGpsLat = ${initLat};
-    let userGpsLng = ${initLng};
+    let userGpsLat = ${hasRealInitGps ? initLat : 'null'};
+    let userGpsLng = ${hasRealInitGps ? initLng : 'null'};
     let followUser = true; // Aktif secara default: langsung mengikuti pergerakan pengguna secara real-time
     let hasCenteredOnInitialGps = false;
     let programmaticMoveTimer = null;
@@ -854,16 +871,25 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       if (!gpsRadarMarker) {
         const gpsIcon = L.divIcon({
           className: 'gps-ring-container',
-          html: '<div class="gps-marker-ring"><div class="gps-marker-core"></div></div>' +
-                '<div id="gps-heading-cone" class="gps-heading-cone">' +
-                  '<svg viewBox="0 0 16 16" width="16" height="16">' +
-                    '<polygon points="8,0 15,15 8,11 1,15" fill="#2563EB" />' +
-                  '</svg>' +
+          html: '<div class="gps-dot-wrap">' +
+                  '<div class="gps-marker-ring"><div class="gps-marker-core"></div></div>' +
+                  '<div id="gps-heading-cone" class="gps-heading-cone">' +
+                    '<svg viewBox="0 0 16 16" width="16" height="16">' +
+                      '<polygon points="8,0 15,15 8,11 1,15" fill="#2563EB" />' +
+                    '</svg>' +
+                  '</div>' +
                 '</div>',
-          iconSize: [28, 28],
-          iconAnchor: [14, 14]
+          iconSize: [0, 0],
+          iconAnchor: [0, 0]
         });
-        gpsRadarMarker = L.marker([lat, lng], { icon: gpsIcon, zIndexOffset: 2000, interactive: false }).addTo(map);
+        // Gunakan AttachedPinMarker di dalam customerPinPane (_rotatePane) agar titik GPS biru 100% presisi
+        // tepat di koordinat jalan asli (0 piksel meleset di segala level zoom & rotasi!)
+        gpsRadarMarker = new AttachedPinMarker([lat, lng], {
+          icon: gpsIcon,
+          pane: 'customerPinPane',
+          zIndexOffset: 3000,
+          interactive: false
+        }).addTo(map);
         gpsHeadingConeEl = document.getElementById('gps-heading-cone');
       } else {
         gpsRadarMarker.setLatLng([lat, lng]);
@@ -889,7 +915,8 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       }
     }
 
-    if (typeof userGpsLat === 'number' && typeof userGpsLng === 'number' && !isNaN(userGpsLat) && !isNaN(userGpsLng)) {
+    // Hanya tampilkan titik GPS biru jika koordinat GPS asli sudah tersedia (bukan koordinat fallback default!)
+    if (HAS_REAL_INIT_GPS && typeof userGpsLat === 'number' && typeof userGpsLng === 'number' && !isNaN(userGpsLat) && !isNaN(userGpsLng)) {
       createOrUpdateGpsMarker(userGpsLat, userGpsLng, 15, null);
     }
 
@@ -1888,19 +1915,16 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       }
       if (gpsHeadingConeEl) {
         gpsHeadingConeEl.style.display = 'block';
-        if (!isHeadingFollowActive) {
-          const mapBearing = map.getBearing ? map.getBearing() : 0;
-          gpsHeadingConeEl.style.transform = 'rotate(' + Math.round(currentHeading - mapBearing) + 'deg)';
-        } else {
-          gpsHeadingConeEl.style.transform = 'rotate(0deg)';
-        }
+        // Karena marker GPS berada di dalam _rotatePane, arah Utara selalu 0 deg terhadap peta:
+        // panah otomatis menunjuk tepat ke arah kompas asli di segala sudut rotasi!
+        gpsHeadingConeEl.style.transform = 'rotate(' + Math.round(currentHeading) + 'deg)';
       }
 
       if (isHeadingFollowActive && map.setBearing && !isMapZooming && !isUserTouching && !(map && map._animatingZoom)) {
         const diff = Math.abs((currentHeading - lastBearingApplied + 540) % 360 - 180);
         if (diff >= 4.0) {
           lastBearingApplied = currentHeading;
-          map.setBearing(currentHeading);
+          map.setBearing(-currentHeading);
         }
       }
     }
@@ -1914,9 +1938,6 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       // Kunci seluruh pin nomor SMB agar selalu tegak (0° terhadap layar) meski peta diputar 360°
       if (customerPinPane) {
         customerPinPane.style.setProperty('--map-counter-rot', (-bearing) + 'deg');
-      }
-      if (gpsHeadingConeEl && !isHeadingFollowActive && currentHeading !== null) {
-        gpsHeadingConeEl.style.transform = 'rotate(' + Math.round(currentHeading - bearing) + 'deg)';
       }
     });
 
@@ -1944,7 +1965,7 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
         }
         if (currentHeading !== null && map.setBearing) {
           lastBearingApplied = currentHeading;
-          map.setBearing(currentHeading);
+          map.setBearing(-currentHeading);
         }
       } else {
         if (chipHeading) {
@@ -2022,20 +2043,22 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       const chipFollow = document.getElementById('chip-follow');
       if (!followUser) {
         followUser = true;
-        hasCenteredOnInitialGps = true;
-        const targetLat = userGpsLat || currentLat;
-        const targetLng = userGpsLng || currentLng;
-        lastPanLat = targetLat;
-        lastPanLng = targetLng;
         if (chipFollow) {
           chipFollow.classList.add('following');
           chipFollow.innerText = '🎯 Ikuti Posisi Saya (Aktif)';
         }
-        isProgrammaticMove = true;
-        if (programmaticMoveTimer) clearTimeout(programmaticMoveTimer);
-        const targetZoom = Math.max(map.getZoom(), 17);
-        map.flyTo([targetLat, targetLng], targetZoom, { duration: 0.65 });
-        programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 750);
+        if (typeof userGpsLat === 'number' && typeof userGpsLng === 'number' && !isNaN(userGpsLat) && !isNaN(userGpsLng)) {
+          hasCenteredOnInitialGps = true;
+          lastPanLat = userGpsLat;
+          lastPanLng = userGpsLng;
+          isProgrammaticMove = true;
+          if (programmaticMoveTimer) clearTimeout(programmaticMoveTimer);
+          const targetZoom = Math.max(map.getZoom(), 17);
+          map.flyTo([userGpsLat, userGpsLng], targetZoom, { duration: 0.65 });
+          programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 750);
+        } else {
+          hasCenteredOnInitialGps = false;
+        }
       } else {
         followUser = false;
         if (chipFollow) {

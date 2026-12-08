@@ -32,7 +32,8 @@ function MapViewer({ style, periodKey = '', userLocation, userHeading, customers
     if (!force && lastLocRef.current) {
       const dLat = Math.abs(lastLocRef.current.lat - loc.lat);
       const dLng = Math.abs(lastLocRef.current.lng - loc.lng);
-      if (dLat < 0.000008 && dLng < 0.000008 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 3.5) {
+      const accImproved = typeof loc.accuracy === 'number' && typeof lastLocRef.current.accuracy === 'number' && (loc.accuracy < lastLocRef.current.accuracy - 2);
+      if (!accImproved && dLat < 0.000006 && dLng < 0.000006 && Math.abs((lastLocRef.current.heading || 0) - (loc.heading || 0)) < 3.5) {
         return;
       }
     }
