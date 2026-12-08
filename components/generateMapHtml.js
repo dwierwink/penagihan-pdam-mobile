@@ -1788,6 +1788,14 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
       // Selalu perbarui posisi marker GPS biru secara real-time
       createOrUpdateGpsMarker(lat, lng, accuracy, heading);
 
+      if (followUser) {
+        const chipFollow = document.getElementById('chip-follow');
+        if (chipFollow && chipFollow.innerText !== '🎯 Ikuti Posisi Saya (Aktif)') {
+          chipFollow.classList.add('following');
+          chipFollow.innerText = '🎯 Ikuti Posisi Saya (Aktif)';
+        }
+      }
+
       if (isMapZooming || isUserTouching || (map && map._animatingZoom)) {
         pendingLocationUpdate = { lat: lat, lng: lng, accuracy: accuracy, heading: heading };
         return;
@@ -2058,6 +2066,18 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
           programmaticMoveTimer = setTimeout(function() { isProgrammaticMove = false; }, 750);
         } else {
           hasCenteredOnInitialGps = false;
+          if (chipFollow) {
+            chipFollow.innerText = '🎯 Mencari GPS...';
+          }
+          // Minta host Native segera mengambil fix GPS segar
+          try {
+            const reqPayload = JSON.stringify({ type: 'REQUEST_GPS' });
+            if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+              window.ReactNativeWebView.postMessage(reqPayload);
+            } else if (window.parent && window.parent !== window) {
+              window.parent.postMessage(reqPayload, '*');
+            }
+          } catch (e) {}
         }
       } else {
         followUser = false;
@@ -2342,6 +2362,16 @@ export function getMapHtml(initialCoords, customers = [], periodKey = '') {
 
     // Panggil awal: render pin menempel & kunci rute jalan untuk bulan ini
     renderRealCustomerMarkers(initialCustomers, true);
+
+    // Beri tahu Native/Web host bahwa peta & window.handleLocationUpdate sudah 100% siap menerima GPS real-time
+    try {
+      const readyPayload = JSON.stringify({ type: 'MAP_READY' });
+      if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+        window.ReactNativeWebView.postMessage(readyPayload);
+      } else if (window.parent && window.parent !== window) {
+        window.parent.postMessage(readyPayload, '*');
+      }
+    } catch (e) {}
   </script>
 </body>
 </html>`;

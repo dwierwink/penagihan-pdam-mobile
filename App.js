@@ -17,6 +17,7 @@ import {
   ToastAndroid,
   ActivityIndicator,
   AppState,
+  InteractionManager,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, initialWindowMetrics, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -27,9 +28,11 @@ import * as ImageManipulator from 'expo-image-manipulator';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library';
 import * as DocumentPicker from 'expo-document-picker';
-import * as XLSX from 'xlsx';
 import MapViewer from './components/MapViewer';
 import MapPicker from './components/MapPicker';
+
+// Separator stabil untuk FlatList (mencegah unmount/remount berulang tiap render)
+const TagihanListSeparator = () => <View style={{ height: 7 }} />;
 
 const MONTHS = [
   'Jan', 'Feb', 'Mar',
@@ -265,55 +268,121 @@ const ensureDirectoryExists = async (dirPath) => {
   }
 };
 
-// Inisialisasi Head Folder & Subfolder internal perangkat HP
+// Inisialisasi Head Folder & Subfolder internal perangkat HP (ringan & cepat saat startup)
 const initStorageDirectories = async () => {
   if (Platform.OS === 'web' || !FileSystem || !HEAD_STORAGE_DIR) return;
   try {
     await ensureDirectoryExists(HEAD_STORAGE_DIR);
     await ensureDirectoryExists(DATABASE_STORAGE_DIR);
     await ensureDirectoryExists(PERSIL_STORAGE_DIR);
-
-    // Migrasi file foto dari direktori lama jika sebelumnya pernah tersimpan di root foto_persil/
-    if (OLD_PERSIL_DIR) {
-      try {
-        const oldInfo = await FileSystem.getInfoAsync(OLD_PERSIL_DIR);
-        if (oldInfo.exists && oldInfo.isDirectory) {
-          const files = await FileSystem.readDirectoryAsync(OLD_PERSIL_DIR);
-          for (const file of files) {
-            const oldPath = `${OLD_PERSIL_DIR}${file}`;
-            const newPath = `${PERSIL_STORAGE_DIR}${file}`;
-            const newInfo = await FileSystem.getInfoAsync(newPath);
-            if (!newInfo.exists) {
-              await FileSystem.copyAsync({ from: oldPath, to: newPath });
-            }
-          }
-        }
-      } catch (migErr) {
-        // Abaikan error migrasi opsional
-      }
-    }
   } catch (err) {
     console.warn('Gagal inisialisasi folder internal:', err);
   }
 };
 
-// 1. Simpan Master Database Data Pelanggan ke Penyimpanan Internal HP
-const savePelangganToInternalStorage = async (data) => {
+// Migrasi opsional foto dari folder lama di background setelah aplikasi selesai terbuka (tidak menghambat startup)
+let hasMigratedLegacyPersilDir = false;
+const migrateLegacyPersilDirInBackground = async () => {
+  if (hasMigratedLegacyPersilDir || Platform.OS === 'web' || !FileSystem || !OLD_PERSIL_DIR || !PERSIL_STORAGE_DIR) return;
+  hasMigratedLegacyPersilDir = true;
   try {
-    if (Platform.OS === 'web') {
+    const oldInfo = await FileSystem.getInfoAsync(OLD_PERSIL_DIR);
+    if (oldInfo.exists && oldInfo.isDirectory) {
+      const files = await FileSystem.readDirectoryAsync(OLD_PERSIL_DIR);
+      if (files.length === 0) return;
+      await ensureDirectoryExists(PERSIL_STORAGE_DIR);
+      for (const file of files) {
+        const oldPath = `${OLD_PERSIL_DIR}${file}`;
+        const newPath = `${PERSIL_STORAGE_DIR}${file}`;
+        const newInfo = await FileSystem.getInfoAsync(newPath);
+        if (!newInfo.exists) {
+          await FileSystem.copyAsync({ from: oldPath, to: newPath });
+        }
+      }
+    }
+  } catch (migErr) {
+    // Abaikan error migrasi opsional
+  }
+};
+
+// Antrian penulisan file agar penulisan ke file yang sama tidak saling bertabrakan / merusak JSON
+const dbWriteQueues = new Map();
+const enqueueFileWrite = (fileKey, task) => {
+  const prev = dbWriteQueues.get(fileKey) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(task)
+    .catch((err) => {
+      console.warn(`Gagal menulis file ${fileKey}:`, err);
+    });
+  dbWriteQueues.set(fileKey, next);
+  return next;
+};
+
+// Tulis JSON secara atomik (tulis ke .tmp lalu pindahkan) agar file tidak korup jika aplikasi ditutup mendadak
+const safeWriteJsonFile = async (filePath, data) => {
+  if (!filePath || !FileSystem) return;
+  await ensureDirectoryExists(DATABASE_STORAGE_DIR);
+  const serialized = JSON.stringify(data);
+  const tmpPath = `${filePath}.tmp`;
+  try {
+    await FileSystem.writeAsStringAsync(tmpPath, serialized, {
+      encoding: FileSystem.EncodingType.UTF8,
+    });
+    try {
+      await FileSystem.deleteAsync(filePath, { idempotent: true });
+    } catch (e) {}
+    await FileSystem.moveAsync({ from: tmpPath, to: filePath });
+  } catch (atomicErr) {
+    // Fallback tulis langsung jika ROM menolak moveAsync
+    await FileSystem.writeAsStringAsync(filePath, serialized, {
+      encoding: FileSystem.EncodingType.UTF8,
+    });
+    try {
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true });
+    } catch (e) {}
+  }
+};
+
+// Baca JSON dengan fallback file .tmp jika penulisan sebelumnya terputus di tengah jalan
+const safeReadJsonFile = async (filePath, expectedType = 'array') => {
+  const fallbackVal = expectedType === 'array' ? [] : {};
+  if (!filePath || !FileSystem) return fallbackVal;
+  const candidates = [filePath, `${filePath}.tmp`];
+  for (const pathToTry of candidates) {
+    try {
+      const info = await FileSystem.getInfoAsync(pathToTry);
+      if (info.exists && (info.size == null || info.size > 0)) {
+        const content = await FileSystem.readAsStringAsync(pathToTry, {
+          encoding: FileSystem.EncodingType.UTF8,
+        });
+        if (content && content.trim()) {
+          const parsed = JSON.parse(content);
+          if (expectedType === 'array' && Array.isArray(parsed)) return parsed;
+          if (expectedType === 'object' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+        }
+      }
+    } catch (err) {
+      console.warn(`Gagal membaca ${pathToTry}:`, err);
+    }
+  }
+  return fallbackVal;
+};
+
+// 1. Simpan Master Database Data Pelanggan ke Penyimpanan Internal HP
+const savePelangganToInternalStorage = (data) => {
+  if (Platform.OS === 'web') {
+    try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem('PDAM_MASTER_PELANGGAN_DB', JSON.stringify(data));
       }
-      return;
+    } catch (err) {
+      console.warn('Gagal menyimpan master database pelanggan:', err);
     }
-    if (!PELANGGAN_DB_FILE || !FileSystem) return;
-    await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    await FileSystem.writeAsStringAsync(PELANGGAN_DB_FILE, JSON.stringify(data), {
-      encoding: FileSystem.EncodingType.UTF8,
-    });
-  } catch (err) {
-    console.warn('Gagal menyimpan master database pelanggan:', err);
+    return Promise.resolve();
   }
+  if (!PELANGGAN_DB_FILE || !FileSystem) return Promise.resolve();
+  return enqueueFileWrite(PELANGGAN_DB_FILE, () => safeWriteJsonFile(PELANGGAN_DB_FILE, data));
 };
 
 // 2. Baca Master Database Data Pelanggan dari Penyimpanan Internal HP
@@ -322,22 +391,15 @@ const loadPelangganFromInternalStorage = async () => {
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined' && window.localStorage) {
         const raw = window.localStorage.getItem('PDAM_MASTER_PELANGGAN_DB');
-        if (raw) return JSON.parse(raw);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed;
+        }
       }
       return [];
     }
-    if (!PELANGGAN_DB_FILE || !FileSystem) return [];
     await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    const info = await FileSystem.getInfoAsync(PELANGGAN_DB_FILE);
-    if (info.exists) {
-      const content = await FileSystem.readAsStringAsync(PELANGGAN_DB_FILE, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      if (content) {
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    }
+    return await safeReadJsonFile(PELANGGAN_DB_FILE, 'array');
   } catch (err) {
     console.warn('Gagal membaca master database pelanggan:', err);
   }
@@ -345,22 +407,19 @@ const loadPelangganFromInternalStorage = async () => {
 };
 
 // 3. Simpan Database Tagihan ke Penyimpanan Internal HP
-const saveTagihanToInternalStorage = async (data) => {
-  try {
-    if (Platform.OS === 'web') {
+const saveTagihanToInternalStorage = (data) => {
+  if (Platform.OS === 'web') {
+    try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem('PDAM_TAGIHAN_DB', JSON.stringify(data));
       }
-      return;
+    } catch (err) {
+      console.warn('Gagal menyimpan database tagihan:', err);
     }
-    if (!TAGIHAN_DB_FILE || !FileSystem) return;
-    await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    await FileSystem.writeAsStringAsync(TAGIHAN_DB_FILE, JSON.stringify(data), {
-      encoding: FileSystem.EncodingType.UTF8,
-    });
-  } catch (err) {
-    console.warn('Gagal menyimpan database tagihan:', err);
+    return Promise.resolve();
   }
+  if (!TAGIHAN_DB_FILE || !FileSystem) return Promise.resolve();
+  return enqueueFileWrite(TAGIHAN_DB_FILE, () => safeWriteJsonFile(TAGIHAN_DB_FILE, data));
 };
 
 // 4. Baca Database Tagihan dari Penyimpanan Internal HP
@@ -369,22 +428,15 @@ const loadTagihanFromInternalStorage = async () => {
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined' && window.localStorage) {
         const raw = window.localStorage.getItem('PDAM_TAGIHAN_DB');
-        if (raw) return JSON.parse(raw);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed;
+        }
       }
       return [];
     }
-    if (!TAGIHAN_DB_FILE || !FileSystem) return [];
     await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    const info = await FileSystem.getInfoAsync(TAGIHAN_DB_FILE);
-    if (info.exists) {
-      const content = await FileSystem.readAsStringAsync(TAGIHAN_DB_FILE, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      if (content) {
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    }
+    return await safeReadJsonFile(TAGIHAN_DB_FILE, 'array');
   } catch (err) {
     console.warn('Gagal membaca database tagihan:', err);
   }
@@ -392,22 +444,19 @@ const loadTagihanFromInternalStorage = async () => {
 };
 
 // 5. Simpan Cache Foto Persil ke Penyimpanan Internal HP
-const saveFotoCacheToInternalStorage = async (data) => {
-  try {
-    if (Platform.OS === 'web') {
+const saveFotoCacheToInternalStorage = (data) => {
+  if (Platform.OS === 'web') {
+    try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem('PDAM_CACHE_FOTO_DB', JSON.stringify(data));
       }
-      return;
+    } catch (err) {
+      console.warn('Gagal menyimpan cache foto persil:', err);
     }
-    if (!FOTO_CACHE_DB_FILE || !FileSystem) return;
-    await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    await FileSystem.writeAsStringAsync(FOTO_CACHE_DB_FILE, JSON.stringify(data), {
-      encoding: FileSystem.EncodingType.UTF8,
-    });
-  } catch (err) {
-    console.warn('Gagal menyimpan cache foto persil:', err);
+    return Promise.resolve();
   }
+  if (!FOTO_CACHE_DB_FILE || !FileSystem) return Promise.resolve();
+  return enqueueFileWrite(FOTO_CACHE_DB_FILE, () => safeWriteJsonFile(FOTO_CACHE_DB_FILE, data));
 };
 
 // 6. Baca Cache Foto Persil dari Penyimpanan Internal HP
@@ -416,22 +465,15 @@ const loadFotoCacheFromInternalStorage = async () => {
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined' && window.localStorage) {
         const raw = window.localStorage.getItem('PDAM_CACHE_FOTO_DB');
-        if (raw) return JSON.parse(raw);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') return parsed;
+        }
       }
       return {};
     }
-    if (!FOTO_CACHE_DB_FILE || !FileSystem) return {};
     await ensureDirectoryExists(DATABASE_STORAGE_DIR);
-    const info = await FileSystem.getInfoAsync(FOTO_CACHE_DB_FILE);
-    if (info.exists) {
-      const content = await FileSystem.readAsStringAsync(FOTO_CACHE_DB_FILE, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      if (content) {
-        const parsed = JSON.parse(content);
-        if (parsed && typeof parsed === 'object') return parsed;
-      }
-    }
+    return await safeReadJsonFile(FOTO_CACHE_DB_FILE, 'object');
   } catch (err) {
     console.warn('Gagal membaca cache foto persil:', err);
   }
@@ -614,51 +656,152 @@ function MainApp() {
   const [isStorageLoaded, setIsStorageLoaded] = useState(false);
   const [isAppActive, setIsAppActive] = useState(true);
   const lastLocationFetchTimeRef = useRef(0);
+  const locationPermissionDeniedRef = useRef(false);
+  const gpsEnablePromptedRef = useRef(false);
   const lastSavedPelangganRef = useRef(null);
   const lastSavedTagihanRef = useRef(null);
   const lastSavedFotoRef = useRef(null);
+  const latestDbRef = useRef({
+    daftarPelanggan: [],
+    daftarTagihanPelanggan: [],
+    fotoPersilByPelanggan: {},
+    isStorageLoaded: false,
+  });
+  latestDbRef.current = {
+    daftarPelanggan,
+    daftarTagihanPelanggan,
+    fotoPersilByPelanggan,
+    isStorageLoaded,
+  };
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
+    let bgTimer = null;
     const sub = AppState.addEventListener('change', (nextState) => {
-      setIsAppActive(nextState === 'active');
+      if (nextState === 'active') {
+        if (bgTimer) {
+          clearTimeout(bgTimer);
+          bgTimer = null;
+        }
+        setIsAppActive(true);
+      } else {
+        // Segera simpan perubahan database yang tertunda saat aplikasi masuk background/tutup
+        const snap = latestDbRef.current;
+        if (snap.isStorageLoaded) {
+          if (snap.daftarPelanggan !== lastSavedPelangganRef.current) {
+            lastSavedPelangganRef.current = snap.daftarPelanggan;
+            savePelangganToInternalStorage(snap.daftarPelanggan);
+          }
+          if (snap.daftarTagihanPelanggan !== lastSavedTagihanRef.current) {
+            lastSavedTagihanRef.current = snap.daftarTagihanPelanggan;
+            saveTagihanToInternalStorage(snap.daftarTagihanPelanggan);
+          }
+          if (snap.fotoPersilByPelanggan !== lastSavedFotoRef.current) {
+            lastSavedFotoRef.current = snap.fotoPersilByPelanggan;
+            saveFotoCacheToInternalStorage(snap.fotoPersilByPelanggan);
+          }
+        }
+        // Tunda pause sensor 600ms hanya saat benar-benar background agar dialog izin sistem tidak memicu loop restart sensor
+        if (nextState === 'background') {
+          if (bgTimer) clearTimeout(bgTimer);
+          bgTimer = setTimeout(() => {
+            setIsAppActive(false);
+          }, 600);
+        }
+      }
     });
     return () => {
+      if (bgTimer) clearTimeout(bgTimer);
       if (sub && sub.remove) sub.remove();
     };
   }, []);
 
-  // Inisialisasi & Muat seluruh database dari penyimpanan internal saat aplikasi dibuka
+  // Inisialisasi & Muat seluruh database secara bertahap setelah Dashboard tampil (anti-lemot & anti-OOM saat startup)
   useEffect(() => {
     let isMounted = true;
-    const initializeDatabase = async () => {
-      await initStorageDirectories();
-      const [savedPelanggan, savedTagihan, savedFotoCache] = await Promise.all([
-        loadPelangganFromInternalStorage(),
-        loadTagihanFromInternalStorage(),
-        loadFotoCacheFromInternalStorage(),
-      ]);
+    let started = false;
+    let legacyTimer = null;
+    let fallbackTimer = null;
 
-      if (isMounted) {
-        if (savedPelanggan && Array.isArray(savedPelanggan) && savedPelanggan.length > 0) {
-          lastSavedPelangganRef.current = savedPelanggan;
-          setDaftarPelanggan(savedPelanggan);
+    const yieldToMain = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const initializeDatabase = async () => {
+      if (started || !isMounted) return;
+      started = true;
+      try {
+        await initStorageDirectories();
+        if (!isMounted) return;
+
+        // Muat satu per satu secara sekuensial agar puncak pemakaian RAM rendah & UI tetap responsif
+        const savedPelanggan = await loadPelangganFromInternalStorage();
+        if (!isMounted) return;
+        const safePelanggan = Array.isArray(savedPelanggan) ? savedPelanggan : [];
+        if (safePelanggan.length > 0) {
+          lastSavedPelangganRef.current = safePelanggan;
+          setDaftarPelanggan(safePelanggan);
+        } else {
+          lastSavedPelangganRef.current = latestDbRef.current.daftarPelanggan;
         }
-        if (savedTagihan && Array.isArray(savedTagihan) && savedTagihan.length > 0) {
-          lastSavedTagihanRef.current = savedTagihan;
-          setDaftarTagihanPelanggan(savedTagihan);
+
+        await yieldToMain();
+        if (!isMounted) return;
+
+        const savedTagihan = await loadTagihanFromInternalStorage();
+        if (!isMounted) return;
+        const safeTagihan = Array.isArray(savedTagihan) ? savedTagihan : [];
+        if (safeTagihan.length > 0) {
+          lastSavedTagihanRef.current = safeTagihan;
+          setDaftarTagihanPelanggan(safeTagihan);
+        } else {
+          lastSavedTagihanRef.current = latestDbRef.current.daftarTagihanPelanggan;
         }
-        if (savedFotoCache && typeof savedFotoCache === 'object' && Object.keys(savedFotoCache).length > 0) {
-          lastSavedFotoRef.current = savedFotoCache;
-          setFotoPersilByPelanggan(savedFotoCache);
+
+        await yieldToMain();
+        if (!isMounted) return;
+
+        const savedFotoCache = await loadFotoCacheFromInternalStorage();
+        if (!isMounted) return;
+        const safeFotoCache =
+          savedFotoCache && typeof savedFotoCache === 'object' && !Array.isArray(savedFotoCache)
+            ? savedFotoCache
+            : {};
+        if (Object.keys(safeFotoCache).length > 0) {
+          lastSavedFotoRef.current = safeFotoCache;
+          setFotoPersilByPelanggan(safeFotoCache);
+        } else {
+          lastSavedFotoRef.current = latestDbRef.current.fotoPersilByPelanggan;
         }
+
         setIsStorageLoaded(true);
+
+        // Jalankan migrasi folder foto lama di background setelah aplikasi siap sepenuhnya
+        legacyTimer = setTimeout(() => {
+          if (isMounted) migrateLegacyPersilDirInBackground();
+        }, 1500);
+      } catch (err) {
+        console.warn('Gagal memuat database awal:', err);
+        if (isMounted) {
+          lastSavedPelangganRef.current = latestDbRef.current.daftarPelanggan;
+          lastSavedTagihanRef.current = latestDbRef.current.daftarTagihanPelanggan;
+          lastSavedFotoRef.current = latestDbRef.current.fotoPersilByPelanggan;
+          setIsStorageLoaded(true);
+        }
       }
     };
 
-    initializeDatabase();
+    const interactionHandle = InteractionManager.runAfterInteractions(() => {
+      initializeDatabase();
+    });
+    // Pengaman: pastikan database tetap dimuat maksimal 120ms setelah mount
+    fallbackTimer = setTimeout(() => {
+      initializeDatabase();
+    }, 120);
+
     return () => {
       isMounted = false;
+      if (interactionHandle && interactionHandle.cancel) interactionHandle.cancel();
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (legacyTimer) clearTimeout(legacyTimer);
     };
   }, []);
 
@@ -668,7 +811,7 @@ function MainApp() {
     const timer = setTimeout(() => {
       lastSavedPelangganRef.current = daftarPelanggan;
       savePelangganToInternalStorage(daftarPelanggan);
-    }, 450);
+    }, 300);
     return () => clearTimeout(timer);
   }, [daftarPelanggan, isStorageLoaded]);
 
@@ -677,7 +820,7 @@ function MainApp() {
     const timer = setTimeout(() => {
       lastSavedTagihanRef.current = daftarTagihanPelanggan;
       saveTagihanToInternalStorage(daftarTagihanPelanggan);
-    }, 450);
+    }, 300);
     return () => clearTimeout(timer);
   }, [daftarTagihanPelanggan, isStorageLoaded]);
 
@@ -686,12 +829,14 @@ function MainApp() {
     const timer = setTimeout(() => {
       lastSavedFotoRef.current = fotoPersilByPelanggan;
       saveFotoCacheToInternalStorage(fotoPersilByPelanggan);
-    }, 450);
+    }, 300);
     return () => clearTimeout(timer);
   }, [fotoPersilByPelanggan, isStorageLoaded]);
 
-  // Data pelanggan untuk rute tagihan sesuai periode aktif (TERKUNCI per bulan & tahun, tidak ikut bergeser saat GPS bergerak)
+  // Data pelanggan untuk rute tagihan sesuai periode aktif (HANYA dihitung saat layar 'rute_tagihan' aktif & memakai indeks Map O(1))
   const rutePelanggan = useMemo(() => {
+    if (currentScreen !== 'rute_tagihan') return [];
+
     // 1. Ambil seluruh data tagihan pelanggan pada periode aktif yang BELUM selesai
     const normSelectedMonth = String(selectedMonth || '').trim().toLowerCase();
     const rawTagihanPeriodeIni = (daftarTagihanPelanggan || []).filter((tagihan) => {
@@ -707,18 +852,29 @@ function MainApp() {
       return !isSelesai;
     });
 
+    // Bangun indeks Map O(1) untuk master pelanggan agar lookup koordinat super cepat pada ribuan data
+    const masterBySmb = new Map();
+    const masterById = new Map();
+    if (Array.isArray(daftarPelanggan) && rawTagihanPeriodeIni.length > 0) {
+      for (let i = 0; i < daftarPelanggan.length; i++) {
+        const p = daftarPelanggan[i];
+        if (!p) continue;
+        if (p.noSmb && !masterBySmb.has(p.noSmb)) masterBySmb.set(p.noSmb, p);
+        if (p.id && !masterById.has(p.id)) masterById.set(p.id, p);
+      }
+    }
+
     // 2. Ambil pelanggan yang memiliki koordinat asli dari daftar tagihan (atau master pelanggan jika ada)
     const validCustomers = [];
     rawTagihanPeriodeIni.forEach((tagihan) => {
       let coords = parseCustomerCoords(tagihan);
-      // Fallback ke master data pelanggan jika tagihan belum memiliki koordinat
+      // Fallback O(1) ke master data pelanggan jika tagihan belum memiliki koordinat
       if (!coords && (tagihan.noSmb || tagihan.id || tagihan.pelangganId)) {
-        const master = (daftarPelanggan || []).find(
-          (p) =>
-            (tagihan.noSmb && p.noSmb === tagihan.noSmb) ||
-            (tagihan.id && p.id === tagihan.id) ||
-            (tagihan.pelangganId && p.id === tagihan.pelangganId)
-        );
+        const master =
+          (tagihan.noSmb && masterBySmb.get(tagihan.noSmb)) ||
+          (tagihan.id && masterById.get(tagihan.id)) ||
+          (tagihan.pelangganId && masterById.get(tagihan.pelangganId)) ||
+          null;
         if (master) {
           coords = parseCustomerCoords(master);
         }
@@ -752,7 +908,53 @@ function MainApp() {
     });
 
     return validCustomers;
-  }, [daftarTagihanPelanggan, daftarPelanggan, selectedMonth, selectedYear, fotoPersilByPelanggan]);
+  }, [currentScreen, daftarTagihanPelanggan, daftarPelanggan, selectedMonth, selectedYear, fotoPersilByPelanggan]);
+
+  // Handler paksa ambil GPS segar jika user menekan "Ikuti Posisi Saya" saat GPS belum terkunci
+  const handleRequestGpsFromMap = useCallback(async () => {
+    if (Platform.OS === 'web') return;
+    locationPermissionDeniedRef.current = false;
+    gpsEnablePromptedRef.current = false;
+    try {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert('Izin Lokasi', 'Aktifkan izin lokasi agar posisi Anda tampil di peta.');
+        return;
+      }
+      if (Platform.OS === 'android' && typeof Location.hasServicesEnabledAsync === 'function') {
+        const enabled = await Location.hasServicesEnabledAsync();
+        if (!enabled && typeof Location.enableNetworkProviderAsync === 'function') {
+          try { await Location.enableNetworkProviderAsync(); } catch (e) {}
+        }
+      }
+      let loc = null;
+      try {
+        loc = await Promise.race([
+          Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.High,
+            mayShowUserSettingsDialog: false,
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+        ]);
+      } catch (e) {
+        loc = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+          mayShowUserSettingsDialog: false,
+        });
+      }
+      if (loc && loc.coords) {
+        lastLocationFetchTimeRef.current = Date.now();
+        setUserLocation({
+          lat: loc.coords.latitude,
+          lng: loc.coords.longitude,
+          accuracy: loc.coords.accuracy || 15,
+          heading: (typeof loc.coords.heading === 'number' && loc.coords.heading >= 0) ? loc.coords.heading : null,
+        });
+      }
+    } catch (e) {
+      console.warn('Manual GPS refresh error:', e);
+    }
+  }, []);
 
   // Handler stabil (anti-re-render MapViewer) untuk menampilkan foto persil saat nomor SMB pada rute tagihan diklik
   const fotoLookupRef = useRef({ fotoPersilByPelanggan, daftarTagihanPelanggan, daftarPelanggan });
@@ -897,8 +1099,13 @@ function MainApp() {
     selectedPhotoFull,
     periodModalVisible,
     modalVisible,
+    tsNoticeModalVisible,
     successModalData,
     selectedPelangganIds,
+    selectedTagihanIds,
+    tagihanTab,
+    editingPelangganForMap,
+    editingPelangganSource,
   ]);
 
   // State form tambah pelanggan manual
@@ -971,39 +1178,31 @@ function MainApp() {
     const customerNoSmb = targetTagihan?.noSmb;
 
     // 1. Simpan foto persil ke semua tagihan pelanggan ini di daftar tagihan (lintas periode)
-    setDaftarTagihanPelanggan((prev) => {
-      const updated = prev.map((item) =>
+    setDaftarTagihanPelanggan((prev) =>
+      prev.map((item) =>
         (item.tagihanId || item.id) === tagihanId ||
           (customerId && item.id === customerId) ||
           (customerNoSmb && item.noSmb === customerNoSmb)
           ? { ...item, fotoPersil: photoUri }
           : item
-      );
-      saveTagihanToInternalStorage(updated);
-      return updated;
-    });
+      )
+    );
 
     // 2. Simpan juga ke master data pelanggan agar saat ditransfer ke periode selanjutnya foto otomatis terbawa
-    setDaftarPelanggan((prev) => {
-      const updated = prev.map((item) =>
+    setDaftarPelanggan((prev) =>
+      prev.map((item) =>
         item.id === customerId || (customerNoSmb && item.noSmb === customerNoSmb)
           ? { ...item, fotoPersil: photoUri }
           : item
-      );
-      savePelangganToInternalStorage(updated);
-      return updated;
-    });
+      )
+    );
 
     // 3. Simpan di map cache fotoPersilByPelanggan
-    setFotoPersilByPelanggan((prev) => {
-      const updated = {
-        ...prev,
-        ...(customerId ? { [customerId]: photoUri } : {}),
-        ...(customerNoSmb ? { [customerNoSmb]: photoUri } : {}),
-      };
-      saveFotoCacheToInternalStorage(updated);
-      return updated;
-    });
+    setFotoPersilByPelanggan((prev) => ({
+      ...prev,
+      ...(customerId ? { [customerId]: photoUri } : {}),
+      ...(customerNoSmb ? { [customerNoSmb]: photoUri } : {}),
+    }));
   };
 
   // Hapus foto persil untuk pelanggan
@@ -1022,33 +1221,28 @@ function MainApp() {
       } catch (e) { }
     }
 
-    setDaftarTagihanPelanggan((prev) => {
-      const updated = prev.map((item) =>
+    setDaftarTagihanPelanggan((prev) =>
+      prev.map((item) =>
         (item.tagihanId || item.id) === tagihanId ||
           (customerId && item.id === customerId) ||
           (customerNoSmb && item.noSmb === customerNoSmb)
           ? { ...item, fotoPersil: null }
           : item
-      );
-      saveTagihanToInternalStorage(updated);
-      return updated;
-    });
+      )
+    );
 
-    setDaftarPelanggan((prev) => {
-      const updated = prev.map((item) =>
+    setDaftarPelanggan((prev) =>
+      prev.map((item) =>
         item.id === customerId || (customerNoSmb && item.noSmb === customerNoSmb)
           ? { ...item, fotoPersil: null }
           : item
-      );
-      savePelangganToInternalStorage(updated);
-      return updated;
-    });
+      )
+    );
 
     setFotoPersilByPelanggan((prev) => {
       const updated = { ...prev };
       if (customerId) delete updated[customerId];
       if (customerNoSmb) delete updated[customerNoSmb];
-      saveFotoCacheToInternalStorage(updated);
       return updated;
     });
   };
@@ -1225,11 +1419,7 @@ function MainApp() {
     const confirmMessage = `Apakah Anda yakin ingin menghapus ${count} data pelanggan yang diceklist secara kolektif dari master database? Data yang dihapus tidak dapat dikembalikan.`;
 
     const executeDelete = () => {
-      setDaftarPelanggan((prev) => {
-        const updated = prev.filter((p) => !selectedPelangganIds.includes(p.id));
-        savePelangganToInternalStorage(updated);
-        return updated;
-      });
+      setDaftarPelanggan((prev) => prev.filter((p) => !selectedPelangganIds.includes(p.id)));
       setSelectedPelangganIds([]);
       if (Platform.OS === 'web') {
         alert(`${count} data pelanggan berhasil dihapus secara kolektif.`);
@@ -1297,13 +1487,11 @@ function MainApp() {
     const confirmMessage = `Apakah Anda yakin ingin menghapus ${count} tagihan pelanggan yang diceklist secara bersamaan dari periode ${MONTH_NAMES[selectedMonth]} ${selectedYear}? Data yang dihapus tidak dapat dikembalikan.`;
 
     const executeDelete = () => {
-      setDaftarTagihanPelanggan((prev) => {
-        const updated = prev.filter(
+      setDaftarTagihanPelanggan((prev) =>
+        prev.filter(
           (item) => !selectedTagihanIds.includes(item.tagihanId || item.id)
-        );
-        saveTagihanToInternalStorage(updated);
-        return updated;
-      });
+        )
+      );
       if (selectedTagihanIds.includes(expandedTagihanId)) {
         setExpandedTagihanId(null);
       }
@@ -1343,8 +1531,8 @@ function MainApp() {
     const targetSmb = item.noSmb;
     const nextStatus = !item.isSelesai;
 
-    setDaftarTagihanPelanggan((prev) => {
-      const updated = prev.map((t) => {
+    setDaftarTagihanPelanggan((prev) =>
+      prev.map((t) => {
         const isMatch =
           (targetTagihanId && t.tagihanId && t.tagihanId === targetTagihanId) ||
           (targetId && t.id && t.id === targetId && t.periodeBulan === item.periodeBulan && String(t.periodeTahun) === String(item.periodeTahun)) ||
@@ -1357,10 +1545,8 @@ function MainApp() {
           };
         }
         return t;
-      });
-      saveTagihanToInternalStorage(updated);
-      return updated;
-    });
+      })
+    );
 
     if (Platform.OS === 'android') {
       ToastAndroid.show(
@@ -1428,11 +1614,7 @@ function MainApp() {
       tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }),
     };
 
-    setDaftarPelanggan((prev) => {
-      const updated = [newCustomer, ...prev];
-      savePelangganToInternalStorage(updated);
-      return updated;
-    });
+    setDaftarPelanggan((prev) => [newCustomer, ...prev]);
 
     // Reset Form Input
     setManualNomorSmb('');
@@ -1446,11 +1628,7 @@ function MainApp() {
   };
 
   const handleDeletePelanggan = (id) => {
-    setDaftarPelanggan((prev) => {
-      const updated = prev.filter((item) => item.id !== id);
-      savePelangganToInternalStorage(updated);
-      return updated;
-    });
+    setDaftarPelanggan((prev) => prev.filter((item) => item.id !== id));
     setSelectedPelangganIds((prev) => prev.filter((itemId) => itemId !== id));
   };
 
@@ -1496,6 +1674,8 @@ function MainApp() {
       }
 
       const asset = result.assets[0];
+      // Lazy-load library Excel hanya saat tombol Import Excel ditekan (hemat RAM & startup jauh lebih cepat)
+      const XLSX = require('xlsx');
       let workbook;
 
       if (Platform.OS === 'web') {
@@ -1729,12 +1909,8 @@ function MainApp() {
         );
       }
 
-      // Masukkan semua data ke dalam data pelanggan dan simpan ke internal storage
-      setDaftarPelanggan((prev) => {
-        const updated = [...importedCustomers, ...prev];
-        savePelangganToInternalStorage(updated);
-        return updated;
-      });
+      // Masukkan semua data ke dalam data pelanggan (otomatis tersimpan ke internal storage)
+      setDaftarPelanggan((prev) => [...importedCustomers, ...prev]);
 
       let pesanSukses = `Berhasil mengimpor ${importedCustomers.length} data pelanggan baru dari file "${asset.name}".`;
       if (duplicateSmbList.length > 0) {
@@ -1819,11 +1995,7 @@ function MainApp() {
         tanggalTransfer: new Date().toLocaleDateString('id-ID'),
       };
 
-      setDaftarTagihanPelanggan((prev) => {
-        const updated = [itemTagihan, ...prev];
-        saveTagihanToInternalStorage(updated);
-        return updated;
-      });
+      setDaftarTagihanPelanggan((prev) => [itemTagihan, ...prev]);
       setSelectedMonth(month);
       setSelectedYear(targetYear);
       setPeriodModalVisible(false);
@@ -2246,11 +2418,19 @@ function MainApp() {
     ]
   );
 
-  // Manajemen Sensor GPS & Kompas Hemat Daya (Anti-Panas):
+  // Manajemen Sensor GPS & Kompas Hemat Daya (Anti-Panas & Anti-Crash saat Startup):
+  // - Di layar Home, Data Pelanggan, Tambah Manual: sensor GPS TIDAK disentuh sama sekali (startup instan & anti-loop izin)
   // - Mode Realtime (watchPosition + watchHeading) HANYA aktif saat berada di layar 'rute_tagihan' & aplikasi foreground
-  // - Di layar lain (Home, Data Pelanggan, Daftar Tagihan, Edit Maps), sensor kontinu DIMATIKAN total dan hanya mengambil 1x lokasi saat diperlukan
+  // - Di layar Daftar Tagihan & Edit Maps: hanya mengambil 1x lokasi saat diperlukan
   useEffect(() => {
-    if (!isAppActive) return;
+    const needsContinuousTracking = currentScreen === 'rute_tagihan';
+    const needsFreshSingleFix =
+      currentScreen === 'daftar_tagihan' ||
+      currentScreen === 'pilih_titik_alamat' ||
+      currentScreen === 'rute_tagihan';
+
+    // Jangan pernah menyentuh modul lokasi/izin saat berada di Home atau background
+    if (!isAppActive || !needsFreshSingleFix) return;
 
     let isMounted = true;
     let subscription = null;
@@ -2264,12 +2444,6 @@ function MainApp() {
     let lastHeadingUpdate = null;
     let lastHeadingTime = 0;
 
-    const needsContinuousTracking = currentScreen === 'rute_tagihan';
-    const needsFreshSingleFix =
-      currentScreen === 'daftar_tagihan' ||
-      currentScreen === 'pilih_titik_alamat' ||
-      currentScreen === 'rute_tagihan';
-
     const pushThrottledLocation = (lat, lng, accuracy, heading, force = false) => {
       if (!isMounted || typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) return;
       if (lat === 0 && lng === 0) return;
@@ -2277,8 +2451,8 @@ function MainApp() {
       const now = Date.now();
       const acc = (typeof accuracy === 'number' && !isNaN(accuracy) && accuracy > 0) ? accuracy : 999;
 
-      // Filter anti-loncatan GPS: tolak sinyal seluler/Wi-Fi meleset (> 45m) jika baru saja mendapat fix satelit akurat (<= 25m)
-      if (!force && lastLocUpdate && lastGoodAccuracy <= 25 && (now - lastGoodAccuracyTime) < 15000 && acc > 45) {
+      // Filter anti-loncatan ekstrem: hanya tolak loncatan menara seluler (> 80m) jika baru saja punya fix GPS satelit sangat akurat (<= 20m)
+      if (!force && lastLocUpdate && lastGoodAccuracy <= 20 && (now - lastGoodAccuracyTime) < 10000 && acc > 80) {
         return;
       }
 
@@ -2298,7 +2472,7 @@ function MainApp() {
         }
       }
 
-      if (acc <= 35 || !lastLocUpdate || (now - lastGoodAccuracyTime) >= 15000) {
+      if (acc <= 40 || !lastLocUpdate || (now - lastGoodAccuracyTime) >= 10000) {
         lastGoodAccuracy = acc;
         lastGoodAccuracyTime = now;
       }
@@ -2378,60 +2552,91 @@ function MainApp() {
 
       // Mode Native (iOS / Android)
       try {
-        if (!needsFreshSingleFix && lastLocationFetchTimeRef.current > 0) {
+        // Cek status izin terlebih dahulu tanpa spam dialog berulang jika user sudah menolak
+        let permStatus = null;
+        if (typeof Location.getForegroundPermissionsAsync === 'function') {
+          try {
+            const currentPerm = await Location.getForegroundPermissionsAsync();
+            permStatus = currentPerm?.status || null;
+          } catch (e) {}
+        }
+        if (permStatus !== 'granted') {
+          if (locationPermissionDeniedRef.current && !needsContinuousTracking) {
+            return;
+          }
+          const req = await Location.requestForegroundPermissionsAsync();
+          permStatus = req?.status || null;
+        }
+        if (permStatus !== 'granted') {
+          locationPermissionDeniedRef.current = true;
           return;
         }
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status !== 'granted' || !isMounted) return;
+        locationPermissionDeniedRef.current = false;
+        if (!isMounted) return;
 
-        // 1. Ambil posisi terakhir dari cache OS HANYA jika masih segar (<= 30 detik) dan akurat (<= 50 meter)
-        if (lastLocationFetchTimeRef.current === 0 && typeof Location.getLastKnownPositionAsync === 'function') {
+        // Pastikan layanan lokasi Android aktif (maksimal 1x prompt agar tidak terjadi loop dialog saat AppState berubah)
+        if (
+          Platform.OS === 'android' &&
+          !gpsEnablePromptedRef.current &&
+          typeof Location.hasServicesEnabledAsync === 'function'
+        ) {
+          try {
+            const enabled = await Location.hasServicesEnabledAsync();
+            if (!enabled && typeof Location.enableNetworkProviderAsync === 'function') {
+              gpsEnablePromptedRef.current = true;
+              await Location.enableNetworkProviderAsync();
+            }
+          } catch (e) {}
+        }
+        if (!isMounted) return;
+
+        // 1. Ambil posisi terakhir OS agar titik langsung muncul cepat sambil menunggu fix satelit baru
+        if (typeof Location.getLastKnownPositionAsync === 'function') {
           try {
             const lastKnown = await Location.getLastKnownPositionAsync({
-              maxAge: 30000,
-              requiredAccuracy: 50,
+              maxAge: 300000,
             });
             if (isMounted && lastKnown && lastKnown.coords) {
-              pushThrottledLocation(lastKnown.coords.latitude, lastKnown.coords.longitude, lastKnown.coords.accuracy, lastKnown.coords.heading, true);
+              pushThrottledLocation(lastKnown.coords.latitude, lastKnown.coords.longitude, lastKnown.coords.accuracy, lastKnown.coords.heading, !lastLocUpdate);
             }
           } catch (e) {}
         }
 
-        // 2. Ambil fix GPS satelit segar (BestForNavigation di Rute Tagihan agar 100% akurat sesuai posisi asli)
-        if (needsFreshSingleFix && (needsContinuousTracking || isLocStale || lastLocationFetchTimeRef.current === 0)) {
-          try {
-            const singleLoc = await Location.getCurrentPositionAsync({
-              accuracy: needsContinuousTracking
-                ? (Location.Accuracy.BestForNavigation || Location.Accuracy.Highest)
-                : Location.Accuracy.Balanced,
-            });
-            if (isMounted && singleLoc && singleLoc.coords) {
-              pushThrottledLocation(singleLoc.coords.latitude, singleLoc.coords.longitude, singleLoc.coords.accuracy, singleLoc.coords.heading, true);
-              if (typeof singleLoc.coords.heading === 'number' && singleLoc.coords.heading >= 0) {
-                pushThrottledHeading(singleLoc.coords.heading);
-              }
-            }
-          } catch (e) {}
-        }
-
-        // 3. Sensor kontinu GPS Satelit Akurasi Tinggi + Kompas HANYA aktif di layar Peta Rute Tagihan Pelanggan
+        // 2. Di layar Rute Tagihan: LANGSUNG nyalakan watchPositionAsync lebih dulu (JANGAN diblokir oleh await getCurrentPositionAsync!)
         if (needsContinuousTracking && isMounted) {
-          subscription = await Location.watchPositionAsync(
-            {
-              accuracy: Location.Accuracy.BestForNavigation || Location.Accuracy.Highest,
-              timeInterval: 1000,
-              distanceInterval: 1,
-              mayShowUserSettingsDialog: true,
-            },
-            (loc) => {
-              if (isMounted && loc && loc.coords) {
-                pushThrottledLocation(loc.coords.latitude, loc.coords.longitude, loc.coords.accuracy, loc.coords.heading, false);
-                if (typeof loc.coords.heading === 'number' && loc.coords.heading >= 0) {
-                  pushThrottledHeading(loc.coords.heading);
-                }
+          const onWatchLocation = (loc) => {
+            if (isMounted && loc && loc.coords) {
+              pushThrottledLocation(loc.coords.latitude, loc.coords.longitude, loc.coords.accuracy, loc.coords.heading, false);
+              if (typeof loc.coords.heading === 'number' && loc.coords.heading >= 0) {
+                pushThrottledHeading(loc.coords.heading);
               }
             }
-          );
+          };
+
+          try {
+            subscription = await Location.watchPositionAsync(
+              {
+                accuracy: Location.Accuracy.High,
+                timeInterval: 1000,
+                distanceInterval: 1,
+                mayShowUserSettingsDialog: false,
+              },
+              onWatchLocation
+            );
+          } catch (watchErr) {
+            // Fallback ke Balanced jika ROM perangkat menolak High
+            try {
+              subscription = await Location.watchPositionAsync(
+                {
+                  accuracy: Location.Accuracy.Balanced,
+                  timeInterval: 1500,
+                  distanceInterval: 2,
+                  mayShowUserSettingsDialog: false,
+                },
+                onWatchLocation
+              );
+            } catch (e2) {}
+          }
 
           try {
             if (typeof Location.watchHeadingAsync === 'function') {
@@ -2447,6 +2652,38 @@ function MainApp() {
           } catch (hErr) {
             // Kompas tidak tersedia, gunakan heading GPS
           }
+        }
+
+        // 3. Jalankan getCurrentPositionAsync secara paralel (non-blocking dengan fallback Balanced) agar fix pertama cepat didapat baik indoor maupun outdoor
+        if (needsFreshSingleFix && (needsContinuousTracking || isLocStale || lastLocationFetchTimeRef.current === 0)) {
+          (async () => {
+            try {
+              const singleLoc = await Promise.race([
+                Location.getCurrentPositionAsync({
+                  accuracy: needsContinuousTracking ? Location.Accuracy.High : Location.Accuracy.Balanced,
+                  mayShowUserSettingsDialog: false,
+                }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('gps-timeout')), 6000)),
+              ]);
+              if (isMounted && singleLoc && singleLoc.coords) {
+                pushThrottledLocation(singleLoc.coords.latitude, singleLoc.coords.longitude, singleLoc.coords.accuracy, singleLoc.coords.heading, true);
+                if (typeof singleLoc.coords.heading === 'number' && singleLoc.coords.heading >= 0) {
+                  pushThrottledHeading(singleLoc.coords.heading);
+                }
+              }
+            } catch (e) {
+              // Fallback cepat dengan Balanced jika sinyal satelit indoor lambat
+              try {
+                const fallbackLoc = await Location.getCurrentPositionAsync({
+                  accuracy: Location.Accuracy.Balanced,
+                  mayShowUserSettingsDialog: false,
+                });
+                if (isMounted && fallbackLoc && fallbackLoc.coords) {
+                  pushThrottledLocation(fallbackLoc.coords.latitude, fallbackLoc.coords.longitude, fallbackLoc.coords.accuracy, fallbackLoc.coords.heading, true);
+                }
+              } catch (e2) {}
+            }
+          })();
         }
       } catch (e) {
         console.warn('Location tracking error:', e);
@@ -2909,9 +3146,9 @@ function MainApp() {
             initialNumToRender={12}
             maxToRenderPerBatch={10}
             windowSize={5}
-            removeClippedSubviews={Platform.OS === 'android'}
+            removeClippedSubviews={false}
             keyboardShouldPersistTaps="handled"
-            ItemSeparatorComponent={() => <View style={{ height: 7 }} />}
+            ItemSeparatorComponent={TagihanListSeparator}
             extraData={`${expandedTagihanId || ''}_${selectedTagihanIds.length}_${tagihanTab}`}
             renderItem={({ item: tagihan, index }) => {
               const itemKey = tagihan.tagihanId || tagihan.id || `tgh-${index}`;
@@ -3254,6 +3491,7 @@ function MainApp() {
             userHeading={userHeading}
             customers={rutePelanggan}
             onOpenFotoPersil={handleOpenFotoPersilFromMap}
+            onRequestGps={handleRequestGpsFromMap}
             isPhotoModalOpen={!!selectedPhotoFull}
             style={styles.mapViewerStyle}
           />
@@ -3415,7 +3653,7 @@ function MainApp() {
               initialNumToRender={15}
               maxToRenderPerBatch={15}
               windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
+              removeClippedSubviews={false}
               keyboardShouldPersistTaps="handled"
               extraData={{
                 expandedPelangganId,
@@ -3646,9 +3884,9 @@ function MainApp() {
       const newCoordsFormatted = `(${target.lat.toFixed(6)}, ${target.lng.toFixed(6)})`;
 
       if (isEditingCustomer) {
-        // 1. Simpan ke master data pelanggan & storage
-        setDaftarPelanggan((prev) => {
-          const updated = prev.map((p) => {
+        // 1. Simpan ke master data pelanggan (otomatis tersimpan ke storage)
+        setDaftarPelanggan((prev) =>
+          prev.map((p) => {
             if (
               p.id === editingPelangganForMap.id ||
               p.id === editingPelangganForMap.pelangganId ||
@@ -3664,14 +3902,12 @@ function MainApp() {
               };
             }
             return p;
-          });
-          savePelangganToInternalStorage(updated);
-          return updated;
-        });
+          })
+        );
 
         // 2. Simpan juga ke daftar tagihan jika ada
-        setDaftarTagihanPelanggan((prev) => {
-          const updated = prev.map((t) => {
+        setDaftarTagihanPelanggan((prev) =>
+          prev.map((t) => {
             if (
               t.id === editingPelangganForMap.id ||
               t.tagihanId === editingPelangganForMap.tagihanId ||
@@ -3688,10 +3924,8 @@ function MainApp() {
               };
             }
             return t;
-          });
-          saveTagihanToInternalStorage(updated);
-          return updated;
-        });
+          })
+        );
 
         if (Platform.OS === 'android') {
           ToastAndroid.show('Titik koordinat berhasil disimpan!', ToastAndroid.SHORT);
@@ -4005,10 +4239,61 @@ function MainApp() {
   );
 }
 
+// Error Boundary tingkat atas agar error tak terduga tidak membuat aplikasi langsung tertutup sendiri
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Terjadi kesalahan sistem.',
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.warn('AppErrorBoundary caught error:', error, info?.componentStack);
+  }
+
+  handleReset = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#F8FAFC', justifyContent: 'center', alignItems: 'center', padding: 24 }}>
+          <View style={{ backgroundColor: '#FFFFFF', borderRadius: 20, padding: 24, width: '100%', maxWidth: 340, alignItems: 'center', borderWidth: 1, borderColor: '#E2E8F0' }}>
+            <Ionicons name="alert-circle-outline" size={48} color="#DC2626" style={{ marginBottom: 12 }} />
+            <Text style={{ fontSize: 17, fontWeight: '800', color: '#0F172A', textAlign: 'center', marginBottom: 8 }}>
+              Terjadi Kendala Sementara
+            </Text>
+            <Text style={{ fontSize: 13, color: '#475569', textAlign: 'center', lineHeight: 19, marginBottom: 18 }}>
+              Data Anda tetap aman tersimpan di perangkat. Tekan tombol di bawah untuk memuat ulang tampilan.
+            </Text>
+            <TouchableOpacity
+              onPress={this.handleReset}
+              activeOpacity={0.85}
+              style={{ backgroundColor: '#07326E', paddingVertical: 12, paddingHorizontal: 22, borderRadius: 12, width: '100%', alignItems: 'center' }}
+            >
+              <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13.5 }}>Muat Ulang Aplikasi</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-      <MainApp />
+      <AppErrorBoundary>
+        <MainApp />
+      </AppErrorBoundary>
     </SafeAreaProvider>
   );
 }

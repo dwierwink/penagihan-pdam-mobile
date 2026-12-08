@@ -3,9 +3,10 @@ import { View, StyleSheet, ActivityIndicator } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { getMapHtml } from './generateMapHtml';
 
-function MapViewer({ style, periodKey = '', userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, isPhotoModalOpen }) {
+function MapViewer({ style, periodKey = '', userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, onRequestGps, isPhotoModalOpen }) {
   const webViewRef = useRef(null);
   const isLoadedRef = useRef(false);
+  const isMapReadyRef = useRef(false);
 
   const latestCustomersRef = useRef(customers);
   latestCustomersRef.current = customers;
@@ -181,6 +182,25 @@ function MapViewer({ style, periodKey = '', userLocation, userHeading, customers
           try {
             const raw = event.nativeEvent.data;
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (data && data.type === 'MAP_READY') {
+              isLoadedRef.current = true;
+              isMapReadyRef.current = true;
+              const currLoc = latestUserLocationRef.current;
+              if (currLoc) {
+                sendLocationToWebView(currLoc, true);
+              }
+              const currHeading = latestUserHeadingRef.current;
+              if (currHeading !== null && currHeading !== undefined) {
+                sendHeadingToWebView(currHeading);
+              }
+              return;
+            }
+            if (data && data.type === 'REQUEST_GPS') {
+              if (typeof onRequestGps === 'function') {
+                onRequestGps();
+              }
+              return;
+            }
             if (data && data.type === 'OPEN_FOTO_PERSIL') {
               if (typeof onOpenFotoPersil === 'function') {
                 onOpenFotoPersil(data);
@@ -194,14 +214,21 @@ function MapViewer({ style, periodKey = '', userLocation, userHeading, customers
         }}
         onLoadEnd={() => {
           isLoadedRef.current = true;
-          const currLoc = latestUserLocationRef.current;
-          if (currLoc) {
-            sendLocationToWebView(currLoc, true);
-          }
-          const currHeading = latestUserHeadingRef.current;
-          if (currHeading !== null && currHeading !== undefined) {
-            sendHeadingToWebView(currHeading);
-          }
+          const pushInitial = () => {
+            const currLoc = latestUserLocationRef.current;
+            if (currLoc) {
+              sendLocationToWebView(currLoc, true);
+            }
+            const currHeading = latestUserHeadingRef.current;
+            if (currHeading !== null && currHeading !== undefined) {
+              sendHeadingToWebView(currHeading);
+            }
+          };
+          pushInitial();
+          // Cadangan jika CDN Leaflet baru selesai inisialisasi beberapa ratus milidetik setelah onLoadEnd
+          setTimeout(() => {
+            if (!isMapReadyRef.current) pushInitial();
+          }, 600);
           const currCusts = latestCustomersRef.current;
           if (currCusts && currCusts.length > 0) {
             sendCustomersToWebView(currCusts, false);

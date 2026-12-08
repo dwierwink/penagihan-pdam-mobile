@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { getMapHtml } from './generateMapHtml';
 
-function MapViewer({ style, periodKey = '', userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, isPhotoModalOpen }) {
+function MapViewer({ style, periodKey = '', userLocation, userHeading, customers = [], onOpenFotoPersil, onSelectCustomer, onRequestGps, isPhotoModalOpen }) {
   const iframeRef = useRef(null);
   const isLoadedRef = useRef(false);
 
@@ -130,6 +130,18 @@ function MapViewer({ style, periodKey = '', userLocation, userHeading, customers
         let data = e.data;
         if (typeof data === 'string') {
           data = JSON.parse(data);
+        }
+        if (data && data.type === 'MAP_READY') {
+          isLoadedRef.current = true;
+          const currLoc = latestUserLocationRef.current;
+          if (currLoc) sendLocationToIframe(currLoc, true);
+          const currHeading = latestUserHeadingRef.current;
+          if (currHeading !== null && currHeading !== undefined) sendHeadingToIframe(currHeading);
+          return;
+        }
+        if (data && data.type === 'REQUEST_GPS') {
+          if (typeof onRequestGps === 'function') onRequestGps();
+          return;
         }
         if (data && data.type === 'OPEN_FOTO_PERSIL') {
           if (typeof onOpenFotoPersil === 'function') {
